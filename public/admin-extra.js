@@ -25,6 +25,8 @@ const ICONS={
   admins:ic('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M21.5 20a6.5 6.5 0 0 0-4-6"/>'),
   account:ic('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>'),
   trash:ic('<path d="M3 6h18M8 6V4h8v2M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14M10 11v6M14 11v6"/>'),
+  clients:ic('<path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-4h6v4M9 10h.01M15 10h.01M9 14h.01M15 14h.01"/>'),
+  packages:ic('<path d="M21 8V21H3V8M1 3h22v5H1zM10 12h4"/>'),
   collapse:ic('<path d="M15 6l-6 6 6 6"/>'),
 };
 window.SSOS.collapsed = (()=>{ try{ return localStorage.getItem("ssos_sidebar_collapsed")==="1"; }catch{ return false; } })();
@@ -40,6 +42,8 @@ window.ssosNav = ()=>`
     ${nvItem(SSOS.page==='sessions'&&window.__filter()==='live',"goSessions('live')","live","Live",'<span class="n" id="n-live"></span>')}
     ${nvItem(SSOS.page==='sessions'&&window.__filter()==='history',"goSessions('history')","history","History",'<span class="n" id="n-hist"></span>')}
     ${nvItem(SSOS.page==='keys',"goPage('keys')","keys","Partners &amp; Keys")}
+    ${nvItem(SSOS.page==='clients'||SSOS.page==='client',"goPage('clients')","clients","Clients")}
+    ${nvItem(SSOS.page==='packages',"goPage('packages')","packages","Packages")}
     ${nvItem(SSOS.page==='docs',"goPage('docs')","docs","Docs")}
     ${isSuper()?nvItem(SSOS.page==='admins',"goPage('admins')","admins","Admins"):''}
     ${nvItem(SSOS.page==='account',"goPage('account')","account","Account")}
@@ -94,14 +98,21 @@ function actHint(r){
   if(r.status===413) return "Request body too large.";
   return r.status>=500?"Server error.":"Request rejected.";
 }
-window.newKey=()=>modal(`<h3>New partner key</h3>
-  <label>Organisation name</label><input id="kOrg" placeholder="e.g. SafeCorps">
+window.newKey=async(preselect)=>{
+  let clients=[]; try{ clients=(await j("/api/admin/clients")).clients; }catch{}
+  const pc=clients.find(c=>c.id===preselect);
+  const opts=clients.map(c=>`<option value="${c.id}" ${c.id===preselect?'selected':''}>${esc(c.name)} (${esc(c.email)})</option>`).join("");
+  modal(`<h3>New partner key</h3>
+  <label>Organisation name</label><input id="kOrg" placeholder="e.g. SafeCorps" value="${pc?esc(pc.name):''}">
+  ${clients.length?`<label>Client (billing) <span class="mut">— all keys of a client share one quota</span></label><select id="kClient"><option value="">Auto — ${isSuper()?'find/create client from organisation':'use my client'}</option>${opts}</select>`:''}
   <label>Webhook URL <span class="mut">(optional, https)</span></label><input id="kHook" placeholder="https://partner.example.com/smart-sos/webhook">
   <label>Allowed origins for the display feed <span class="mut">(comma separated, * for any)</span></label><input id="kOrig" placeholder="https://partner.example.com">
   <div class="err" id="kErr"></div><button class="btn primary" onclick="createKey()">Generate key</button>`);
+};
 window.createKey=async()=>{
   try{
-    const d=await j("/api/keys",{method:"POST",body:JSON.stringify({orgName:$("#kOrg").value,webhookUrl:$("#kHook").value,allowedOrigins:$("#kOrig").value})});
+    const clientId=$("#kClient")?$("#kClient").value:"";
+    const d=await j("/api/keys",{method:"POST",body:JSON.stringify({orgName:$("#kOrg").value,webhookUrl:$("#kHook").value,allowedOrigins:$("#kOrig").value,clientId:clientId||undefined})});
     modal(`<h3>Key created — ${esc(d.key.orgName)}</h3><p class="mut sm">Hand these to the partner over a secure channel. You can reveal them again later from Manage.</p>
       ${secretRow("API key (server-side only — X-API-Key)",d.apiKey)}${secretRow("Read token (public display feed)",d.readToken)}${secretRow("Webhook signing secret (HMAC-SHA256)",d.webhookSecret)}
       <button class="btn primary" onclick="closeModal();goPage('keys')">Done</button>`);
@@ -167,12 +178,25 @@ async function renderTrash(el){
 window.restoreItem=async(type,id,btn)=>{ btn.disabled=true; try{ await j(`/api/trash/${type}/${id}/restore`,{method:"POST"}); goPage('trash'); }catch(e){ btn.disabled=false; alert(e.message); } };
 
 // ---------------- Account ----------------
-function renderAccount(el){
+async function renderAccount(el){
   const me=SSOS.me;
+  let usageCard="";
+  if(!isSuper()){
+    try{
+      const d=await j("/api/client/me/usage"); const u=d.usage, l=d.limits;
+      usageCard=`<div class="card"><h3>Plan &amp; usage</h3>${d.plan&&l?`
+        <div class="kv"><span class="k">Plan</span><span class="v">${esc(d.plan.package.name)} · ${fmtMoney(d.plan.package.priceMonthly)}/mo</span></div>
+        <div class="kv"><span class="k">Period</span><span class="v">${fmtDate(d.period.start)} – ${fmtDate(d.period.end)}</span></div>
+        <div class="kv"><span class="k">Subscription</span><span class="v">${fmtDate(d.plan.startDate)} – ${fmtDate(d.plan.endDate)}</span></div>
+        ${pbar("Sessions",u.sessions_count,l.maxSessions)}${pbar("Devices",u.devices_count,l.maxDevices)}${pbar("Storage",u.storage_bytes,l.maxStorageGb*1073741824,fmtBytes)}${pbar("API Keys",d.keyCount,l.maxApiKeys)}${pbar("Concurrent",u.concurrent,l.maxConcurrent)}`
+        :`<p class="sm" style="color:#ff6b6b">No active subscription. Contact support to renew or upgrade.</p>`}</div>`;
+    }catch{}
+  }
   el.innerHTML=`<div class="page narrow"><h2>Account</h2>
     <div class="card"><div class="kv"><span class="k">Username</span><span class="v">${esc(me.username)}</span></div>
     <div class="kv"><span class="k">Email</span><span class="v">${esc(me.email||'—')}</span></div>
     <div class="kv"><span class="k">Role</span><span class="v">${isSuper()?'Superadmin':'Admin'}</span></div></div>
+    ${usageCard}
     ${isSuper()?'':`<div class="card"><h3>Change password</h3><label>Current password</label><input id="cP" type="password" autocomplete="current-password"><label>New password (min 8)</label><input id="nP" type="password" autocomplete="new-password"><label>Confirm new password</label><input id="nP2" type="password" autocomplete="new-password"><div class="err" id="cErr"></div><button class="btn primary" onclick="changePw()">Update password</button></div>`}
   </div>`;
 }
@@ -249,11 +273,127 @@ curl -X POST ${P}/sessions/a1b2c3d4/livekit/viewer -H "X-API-Key: ${KEY}" -H "Co
   </div>`;
 }
 
+// ---------------- Billing: Clients & Packages ----------------
+const fmtDate=(v)=>v?String(v).slice(0,10):"—";
+const fmtBytes=(b)=>{ b=Number(b||0); const gb=b/1073741824; return gb>=1?gb.toFixed(1)+" GB":(b/1048576).toFixed(1)+" MB"; };
+const fmtMoney=(n)=>"$"+(Number(n||0)%1?Number(n||0).toFixed(2):String(Number(n||0)));
+const todayStr=()=>{ const d=new Date(); return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); };
+const addDays=(s,n)=>{ const d=new Date(s+"T00:00:00"); d.setDate(d.getDate()+n); return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); };
+const planChip=(st)=>st==='active'?'<span class="pill ok">Active</span>':st==='pending'?'<span class="pill live">Pending</span>':st==='suspended'?'<span class="pill bad">Suspended</span>':`<span class="pill ended">${esc(st||'—')}</span>`;
+function pbar(label,used,max,fmt){
+  const pct=max>0?Math.min(100,Math.round(100*Number(used)/Number(max))):0;
+  const cls=pct>=95?"bad":pct>=80?"warn":"ok";
+  const f=(v)=>fmt?fmt(v):String(v);
+  return `<div class="bar-row"><div class="bar-top"><span>${label}</span><span class="mut">${f(used)} / ${f(max)}</span></div><div class="bar"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div></div>`;
+}
+async function renderClients(el){
+  el.innerHTML=`<div class="page"><div class="ph"><h2>Clients</h2><div class="sp"></div><button class="btn primary" onclick="newClient()">+ New client</button></div><div id="clBody" class="mut">Loading…</div></div>`;
+  const {clients}=await j("/api/admin/clients");
+  if(!clients.length){ $("#clBody").innerHTML=`<div class="emptybox">No clients yet. Existing admins and partner keys are aligned on first start; add a client to assign a package.</div>`; return; }
+  $("#clBody").innerHTML=`<table class="tbl"><thead><tr><th>Client</th><th>Package</th><th>Usage this month</th><th>Keys</th><th>Status</th><th></th></tr></thead><tbody>
+  ${clients.map(c=>{
+    const sub=c.subscription, u=c.usage, l=c.limits;
+    const planTxt = c.activePlan && sub ? `${esc(sub.packageName)} <span class="mut">· ${fmtMoney(sub.priceMonthly)}/mo</span><div class="mut sm">until ${fmtDate(sub.endDate)}</div>`
+      : sub ? `${esc(sub.packageName)} <span class="mut">· ${esc(sub.status)}</span><div class="mut sm">ended ${fmtDate(sub.endDate)}</div>`
+      : '<span class="mut">No package</span>';
+    return `<tr>
+      <td><b>${esc(c.name)}</b><div class="mut sm">${esc(c.email)}</div></td>
+      <td class="sm">${planTxt}</td>
+      <td class="sm">${l?`${u.sessions_count} / ${l.maxSessions} sessions<div class="mut">${fmtBytes(u.storage_bytes)} / ${l.maxStorageGb} GB</div>`:'<span class="mut">—</span>'}</td>
+      <td>${c.keyCount}</td>
+      <td>${planChip(c.status)} ${c.activePlan?'<span class="pill ok">Plan active</span>':'<span class="pill bad">Frozen</span>'}</td>
+      <td class="acts"><button class="btn sm" onclick="openClient('${c.id}')">Open</button></td></tr>`;
+  }).join("")}</tbody></table>`;
+}
+window.openClient=(id)=>{ SSOS.page='client'; SSOS.clientId=id; SSOS.clientTab='overview'; window.__rerender(); };
+window.backClients=()=>{ SSOS.page='clients'; SSOS.clientId=null; window.__rerender(); };
+window.setClientTab=(t)=>{ SSOS.clientTab=t; window.__rerender(); };
+window.newClient=()=>modal(`<h3>New client</h3>
+  <label>Name</label><input id="clName" placeholder="e.g. SafeCorps">
+  <label>Email</label><input id="clEmail" type="email" placeholder="billing@example.com">
+  <label>Phone <span class="mut">(optional)</span></label><input id="clPhone">
+  <label>Notes <span class="mut">(optional)</span></label><input id="clNotes">
+  <div class="err" id="clErr"></div><button class="btn primary" onclick="createClient()">Create client</button>`);
+window.createClient=async()=>{ try{ const d=await j("/api/admin/clients",{method:"POST",body:JSON.stringify({name:$("#clName").value,email:$("#clEmail").value,phone:$("#clPhone").value,notes:$("#clNotes").value})}); closeModal(); openClient(d.client.id); }catch(e){ $("#clErr").textContent=e.message; } };
+window.editClient=(id)=>{ const c=(window.__clientDetail||{}).client; if(!c) return;
+  modal(`<h3>Edit client</h3><label>Name</label><input id="clName" value="${esc(c.name)}"><label>Email</label><input id="clEmail" type="email" value="${esc(c.email)}"><label>Phone</label><input id="clPhone" value="${esc(c.phone||'')}"><label>Notes</label><input id="clNotes" value="${esc(c.notes||'')}"><div class="err" id="clErr"></div><button class="btn primary" onclick="saveClient('${id}')">Save</button>`); };
+window.saveClient=async(id)=>{ try{ await j(`/api/admin/clients/${id}`,{method:"PATCH",body:JSON.stringify({name:$("#clName").value,email:$("#clEmail").value,phone:$("#clPhone").value,notes:$("#clNotes").value})}); closeModal(); window.__rerender(); }catch(e){ $("#clErr").textContent=e.message; } };
+window.setClientStatus=async(id,st)=>{ if(!confirm(st==='suspended'?"Suspend this client? All its API calls freeze until you reactivate it.":"Activate this client?")) return; try{ await j(`/api/admin/clients/${id}`,{method:"PATCH",body:JSON.stringify({status:st})}); window.__rerender(); }catch(e){ alert(e.message); } };
+window.assignPkg=async(id)=>{ try{ await j(`/api/admin/clients/${id}/subscribe`,{method:"POST",body:JSON.stringify({package_id:$("#pkSel").value,start_date:$("#pkStart").value,end_date:$("#pkEnd").value,notes:$("#pkNotes").value})}); window.__rerender(); }catch(e){ $("#pkErr").textContent=e.message; } };
+async function renderClient(el, id){
+  el.innerHTML=`<div class="page"><div class="mut">Loading…</div></div>`;
+  const [d, pk] = await Promise.all([j(`/api/admin/clients/${id}`), j("/api/admin/packages")]);
+  window.__clientDetail=d;
+  const c=d.client, tab=SSOS.clientTab||'overview';
+  const head=`<div class="ph"><button class="btn sm" onclick="backClients()">← Clients</button><h2 style="margin-left:6px">${esc(c.name)}</h2>${planChip(c.status)}${d.activePlan?'<span class="pill ok">Plan active</span>':'<span class="pill bad">Frozen</span>'}<div class="sp"></div>
+    ${c.status==='active'?`<button class="btn sm warn" onclick="setClientStatus('${c.id}','suspended')">Suspend</button>`:`<button class="btn sm" onclick="setClientStatus('${c.id}','active')">Activate</button>`}
+    <button class="btn sm" onclick="editClient('${c.id}')">Edit</button></div>
+    <div class="tabs2"><div class="tab ${tab==='overview'?'on':''}" onclick="setClientTab('overview')">Overview</div><div class="tab ${tab==='usage'?'on':''}" onclick="setClientTab('usage')">Usage</div><div class="tab ${tab==='keys'?'on':''}" onclick="setClientTab('keys')">API Keys (${d.keys.length})</div></div>`;
+  let body="";
+  if(tab==='overview'){
+    const plan=d.plan;
+    body=`<div class="grid2">
+      <div class="card"><h3>Client</h3>
+        <div class="kv"><span class="k">Email</span><span class="v">${esc(c.email)}</span></div>
+        <div class="kv"><span class="k">Phone</span><span class="v">${esc(c.phone||'—')}</span></div>
+        <div class="kv"><span class="k">Created</span><span class="v">${c.createdAt?new Date(c.createdAt).toLocaleDateString():'—'}</span></div>
+        <div class="kv"><span class="k">Notes</span><span class="v">${esc(c.notes||'—')}</span></div></div>
+      <div class="card"><h3>Current package</h3>
+        ${plan?`<div class="kv"><span class="k">Plan</span><span class="v">${esc(plan.package.name)} · ${fmtMoney(plan.package.priceMonthly)}/mo</span></div>
+        <div class="kv"><span class="k">Period</span><span class="v">${fmtDate(plan.startDate)} – ${fmtDate(plan.endDate)}</span></div>
+        <div class="kv"><span class="k">Status</span><span class="v">${planChip(plan.status)}</span></div>`
+        :`<p class="sm" style="color:#ff6b6b">No active subscription. API calls for this client are frozen (402).</p>`}</div></div>
+      <div class="card"><h3>Assign package</h3>
+        <label>Package</label><select id="pkSel">${pk.packages.map(p=>`<option value="${p.id}">${esc(p.name)} — ${fmtMoney(p.priceMonthly)}/mo · ${p.maxSessions} sessions · ${p.maxApiKeys} key(s)</option>`).join("")}</select>
+        <div class="row"><div style="flex:1"><label>Start date</label><input id="pkStart" type="date" value="${todayStr()}"></div><div style="flex:1"><label>End date</label><input id="pkEnd" type="date" value="${addDays(todayStr(),365)}"></div></div>
+        <label>Notes <span class="mut">(optional)</span></label><input id="pkNotes" placeholder="e.g. 6-month Growth plan">
+        <div class="err" id="pkErr"></div>
+        <button class="btn primary" onclick="assignPkg('${c.id}')">Assign package</button>
+      </div>
+      <div class="card"><h3>Subscription history</h3>
+        ${d.subscriptions.length?`<table class="tbl"><thead><tr><th>Package</th><th>Start</th><th>End</th><th>Status</th><th>Notes</th></tr></thead><tbody>${d.subscriptions.map(s=>`<tr><td><b>${esc(s.packageName)}</b></td><td class="sm">${fmtDate(s.startDate)}</td><td class="sm">${fmtDate(s.endDate)}</td><td>${planChip(s.status)}</td><td class="sm mut">${esc(s.notes||'')}</td></tr>`).join("")}</tbody></table>`:'<div class="emptybox">No subscriptions yet.</div>'}
+      </div>`;
+  } else if(tab==='usage'){
+    const u=d.usage, l=d.limits;
+    body=`<div class="card"><h3>Usage · ${fmtDate(d.period.start)} – ${fmtDate(d.period.end)}</h3>
+      ${d.plan&&l?`
+      <div class="kv"><span class="k">Plan</span><span class="v">${esc(d.plan.package.name)} (${fmtMoney(d.plan.package.priceMonthly)}/mo)</span></div>
+      <div class="kv"><span class="k">Subscription</span><span class="v">${fmtDate(d.plan.startDate)} – ${fmtDate(d.plan.endDate)} · ${esc(d.plan.status)}</span></div>
+      ${pbar("Sessions",u.sessions_count,l.maxSessions)}
+      ${pbar("Devices",u.devices_count,l.maxDevices)}
+      ${pbar("Storage",u.storage_bytes,l.maxStorageGb*1073741824,fmtBytes)}
+      ${pbar("API Keys",d.keyCount,l.maxApiKeys)}
+      ${pbar("Concurrent",u.concurrent,l.maxConcurrent)}
+      <p class="mut sm">Hard freeze at the limit: new SOS gets 402 session_limit_reached / 429 concurrent_limit; media gets 402 storage_limit_reached. Peak concurrent this month: ${u.concurrent_peak}.</p>`
+      :`<p class="sm" style="color:#ff6b6b">No active subscription — this client is frozen (402 plan_expired_or_missing).</p>`}
+    </div>`;
+  } else {
+    const keys=d.keys;
+    body=`<div class="card"><div class="ph"><h3 style="margin:0">API keys</h3><div class="sp"></div><button class="btn sm primary" onclick="newKey('${c.id}')">+ New key for this client</button></div>
+      ${keys.length?`<table class="tbl"><thead><tr><th>Key</th><th>Org / partner</th><th>Webhook</th><th>Sessions</th><th>Status</th><th></th></tr></thead><tbody>
+      ${keys.map(k=>`<tr><td><code>${esc(k.keyPrefix)}</code></td><td>${esc(k.orgName)}<div class="mut sm">${esc(k.partner)}</div></td><td class="sm">${k.webhookUrl?esc(k.webhookUrl):'<span class="mut">—</span>'}</td><td>${k.sessionCount}${k.activeCount?` <span class="pill live">${k.activeCount} live</span>`:''}</td><td>${k.enabled?'<span class="pill ok">Enabled</span>':'<span class="pill ended">Disabled</span>'}</td><td class="acts"><button class="btn sm" onclick="goPage('keys')">Manage</button></td></tr>`).join("")}</tbody></table>
+      <p class="mut sm">All keys of this client share one billing pool. Limit: ${d.limits?d.limits.maxApiKeys:'—'} key(s).</p>`
+      :`<div class="emptybox">No API keys for this client yet.</div>`}
+    </div>`;
+  }
+  el.innerHTML=`<div class="page">${head}${body}</div>`;
+}
+async function renderPackages(el){
+  el.innerHTML=`<div class="page"><div class="ph"><h2>Packages</h2></div><div id="pkBody" class="mut">Loading…</div></div>`;
+  const {packages}=await j("/api/admin/packages");
+  $("#pkBody").innerHTML=`<table class="tbl"><thead><tr><th>Package</th><th>Price</th><th>Devices</th><th>Sessions / mo</th><th>Storage</th><th>API keys</th><th>Concurrent</th><th>Media retention</th><th>Status</th></tr></thead><tbody>
+    ${packages.map(p=>`<tr><td><b>${esc(p.name)}</b><div class="mut sm">${esc(p.slug)}</div></td><td>${fmtMoney(p.priceMonthly)}<span class="mut sm">/mo</span></td><td>${p.maxDevices}</td><td>${p.maxSessions}</td><td>${p.maxStorageGb} GB</td><td>${p.maxApiKeys}</td><td>${p.maxConcurrent}</td><td>${p.mediaRetentionDays} days</td><td>${p.isActive?'<span class="pill ok">Active</span>':'<span class="pill ended">Inactive</span>'}</td></tr>`).join("")}</tbody></table>
+    <p class="mut sm">Limits are enforced at the client level: every API key of the same client shares one pool.</p>`;
+}
+
 window.ssosRenderPage = async(el)=>{
   try{
     if(SSOS.page==="keys") await renderKeys(el);
+    else if(SSOS.page==="clients") await renderClients(el);
+    else if(SSOS.page==="client") await renderClient(el, SSOS.clientId);
+    else if(SSOS.page==="packages") await renderPackages(el);
     else if(SSOS.page==="admins" && isSuper()) await renderAdmins(el);
-    else if(SSOS.page==="account") renderAccount(el);
+    else if(SSOS.page==="account") await renderAccount(el);
     else if(SSOS.page==="docs") await renderDocs(el);
     else if(SSOS.page==="trash") await renderTrash(el);
   }catch(e){ el.innerHTML=`<div class="page"><div class="err">${esc(e.message)}</div></div>`; }
@@ -308,5 +448,13 @@ const css=document.createElement("style"); css.textContent=`
 .ph .btn{margin-top:0!important}
 .pill.ok{background:rgba(53,192,138,.14);color:#35c08a}.pill.bad{background:rgba(255,77,94,.14);color:#ff6b6b}
 .org-chip{font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(99,140,255,.14);color:#9db4ff;font-weight:600}
+.pill.bad{background:rgba(255,77,94,.14);color:#ff6b6b}.pill.warn{background:rgba(245,184,74,.14);color:#f5b84a}
+.tabs2{display:flex;gap:4px;margin:0 0 16px;border-bottom:1px solid rgba(255,255,255,.08)}
+.tab{padding:8px 12px;cursor:pointer;font-size:13px;color:#8a93a6;border-bottom:2px solid transparent;margin-bottom:-1px}
+.tab.on{color:#fff;border-bottom-color:#ff4d5e}
+.bar-row{margin:12px 0}.bar-top{display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:5px}
+.bar{height:8px;background:rgba(255,255,255,.06);border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;background:#35c08a}.bar-fill.warn{background:#f5b84a}.bar-fill.bad{background:#ff6b6b}
+.modal select,.page select{width:100%;box-sizing:border-box;background:#0b0e15;border:1px solid rgba(255,255,255,.1);color:#e8ecf4;border-radius:9px;padding:9px 11px;font-size:13.5px}
 `; document.head.appendChild(css);
 })();

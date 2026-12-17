@@ -19,6 +19,7 @@ import multer from "multer";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import * as db from "./db.js";
+import { getClientLimits, getCurrentMonthUsage, incrementUsage, periodFor, dateStr, addDaysStr } from "./billing.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -120,6 +121,7 @@ await db.legacyImport({
   makeKeyRow: (k) => ({ prefix: keyPrefix(k.key.includes("_") ? k.key : "legacy_" + k.key), enc: encrypt(k.key),
     orgName: k.partner === "safecorps" ? "SafeCorps" : k.partner, webhookSecret: k.key, readToken: genReadToken() }),
 });
+await db.reconcileBilling();
 
 const sessions = await db.loadSessions();
 console.log("Loaded " + sessions.size + " session(s) from Postgres");
@@ -141,6 +143,81 @@ setInterval(() => {
 // ---- write-through persistence ----
 function persist(s) { return db.upsertSession(s).catch((e) => console.error("persist failed", s.id, e.message)); }
 const bg = (p) => p.catch((e) => console.error("db write failed", e.message));
+
+// =====================================================================
+// billing: plans, usage, enforcement
+// =====================================================================
+const GB = 1024 * 1024 * 1024;
+function clientActiveCount(clientId) {
+  let n = 0;
+  for (const s of sessions.values()) {
+    if (!s.active) continue;
+    const k = s.keyId && keysById.get(s.keyId);
+    if (k && k.client_id === clientId) n++;
+  }
+  return n;
+}
+async function distinctDeviceIds(clientId, periodStart) {
+  const r = await db.q(`SELECT DISTINCT s.device_id FROM sessions s JOIN partner_keys k ON k.id=s.key_id
+    WHERE k.client_id=$1 AND s.device_id IS NOT NULL AND s.started_at >= extract(epoch from $2::date::timestamptz)*1000`, [clientId, periodStart]);
+  return r.rows.map((x) => x.device_id);
+}
+async function evaluateBilling(key, kind, opts = {}) {
+  if (!key?.client_id) return { deny: { status: 403, body: { error: "no_client_linked", message: "This API key is not linked to a client account." } } };
+  const cr = await db.q("SELECT id,status,name FROM clients WHERE id=$1", [key.client_id]);
+  const client = cr.rows[0];
+  if (!client || client.status !== "active") return { deny: { status: 402, body: { error: "client_suspended", message: "This client account is suspended or inactive. Contact support." } } };
+  if (kind === "continue") return { clientId: key.client_id, client };
+  const plan = await getClientLimits(key.client_id);
+  if (!plan) return { deny: { status: 402, body: { error: "plan_expired_or_missing", message: "No active subscription. Contact support to renew or upgrade." } } };
+  const usage = await getCurrentMonthUsage(key.client_id);
+  const limits = plan.limits;
+  if (kind === "sos") {
+    // An active duplicate (same external_ref) can still renew tokens without counting as a new SOS.
+    const ext = opts.externalRef;
+    if (ext) {
+      for (const s of sessions.values()) {
+        if (s.keyId === key.id && s.externalRef === ext && s.active) return { clientId: key.client_id, client, plan, usage, duplicateRenewal: true };
+      }
+    }
+    if (usage.sessions_count >= limits.maxSessions) return { deny: { status: 402, body: { error: "session_limit_reached", message: `Monthly session limit (${limits.maxSessions}) reached.`, usage, limits } } };
+    if (clientActiveCount(key.client_id) >= limits.maxConcurrent) return { deny: { status: 429, body: { error: "concurrent_limit", message: "Too many concurrent SOS sessions.", usage, limits } } };
+    const devId = String(opts.deviceId || "unknown-device").slice(0, 128);
+    const devs = await distinctDeviceIds(key.client_id, usage.period_start);
+    if (!devs.includes(devId) && devs.length >= limits.maxDevices) return { deny: { status: 402, body: { error: "device_limit_reached", message: `Monthly device limit (${limits.maxDevices}) reached.`, usage, limits } } };
+    if (usage.storage_bytes >= limits.maxStorageGb * GB) return { deny: { status: 402, body: { error: "storage_limit_reached", message: "Monthly storage quota exceeded.", usage, limits } } };
+  }
+  if (kind === "media") {
+    if (usage.storage_bytes >= limits.maxStorageGb * GB) return { deny: { status: 402, body: { error: "storage_limit_reached", message: "Monthly storage quota exceeded.", usage, limits } } };
+  }
+  return { clientId: key.client_id, client, plan, usage };
+}
+function billingGuard(kind) {
+  return async (req, res, next) => {
+    const ev = await evaluateBilling(req.key, kind, {
+      externalRef: req.body?.external_ref ? String(req.body.external_ref).slice(0, 128) : null,
+      deviceId: req.body?.device_id,
+    });
+    if (ev.deny) return res.status(ev.deny.status).json(ev.deny.body);
+    req.clientPlan = ev.plan || null;
+    req.clientUsage = ev.usage || null;
+    req.clientId = ev.clientId;
+    next();
+  };
+}
+async function sessionMediaBilling(s) {
+  const k = s?.keyId && keysById.get(s.keyId);
+  if (!k) return null;
+  return await evaluateBilling(k, "media");
+}
+async function recordSessionCreated(key, s) {
+  if (!key?.client_id) return;
+  try {
+    const { period_start } = periodFor();
+    const devs = await distinctDeviceIds(key.client_id, period_start);
+    await incrementUsage(key.client_id, { sessions: 1, devices: devs.length, concurrentPeak: clientActiveCount(key.client_id) });
+  } catch (e) { console.error("usage record failed", e.message); }
+}
 
 // =====================================================================
 // auth
@@ -287,7 +364,7 @@ app.post("/api/account/password", requireAdmin, async (req, res) => {
 // =====================================================================
 async function keyView(k, a, adminNames) {
   const v = {
-    id: k.id, orgName: k.org_name, partner: k.partner, keyPrefix: k.key_prefix, readToken: k.read_token,
+    id: k.id, orgName: k.org_name, partner: k.partner, keyPrefix: k.key_prefix, readToken: k.read_token, clientId: k.client_id || null,
     webhookUrl: k.webhook_url, allowedOrigins: k.allowed_origins || [], enabled: k.enabled, imported: k.imported,
     createdAt: k.created_at, lastUsedAt: pendingLastUsed.has(k.id) ? new Date(pendingLastUsed.get(k.id)) : k.last_used_at,
     sessionCount: [...sessions.values()].filter((s) => s.keyId === k.id).length,
@@ -323,13 +400,53 @@ app.post("/api/keys", requireAdmin, async (req, res) => {
   if (!orgName) return res.status(400).json({ error: "Organisation name required" });
   const partner = slugify(req.body?.partner || orgName);
   let webhookUrl; try { webhookUrl = cleanWebhook(req.body?.webhookUrl); } catch (e) { return res.status(400).json({ error: e.message }); }
+  // Resolve the billing client for this key (all keys of one client share one quota pool).
+  let client = null;
+  let newClient = false;
+  const wantedClient = String(req.body?.clientId || "");
+  if (wantedClient) {
+    if (!UUID_RE.test(wantedClient)) return res.status(400).json({ error: "Invalid client" });
+    const cr = await db.q("SELECT * FROM clients WHERE id=$1", [wantedClient]);
+    client = cr.rows[0] || null;
+    if (!client || !clientVisible(req.admin, client)) return res.status(404).json({ error: "Client not found" });
+  } else if (!isSuper(req.admin)) {
+    const cr = await db.q("SELECT * FROM clients WHERE created_by=$1 ORDER BY created_at LIMIT 1", [req.admin.id]);
+    client = cr.rows[0] || null;
+    if (!client) {
+      const email = String(req.admin.email || (req.admin.username + "@client.local")).toLowerCase();
+      try {
+        const ins = await db.q("INSERT INTO clients(name,email,created_by,notes) VALUES($1,$2,$3,$4) RETURNING *", [orgName, email, req.admin.id, "Created with first API key"]);
+        client = ins.rows[0]; newClient = true;
+      } catch (e) {
+        if (e.code !== "23505") throw e;
+        client = (await db.q("SELECT * FROM clients WHERE lower(email)=lower($1) LIMIT 1", [email])).rows[0] || null;
+        if (!client) return res.status(409).json({ error: "Client email already used" });
+      }
+    }
+  } else {
+    const email = partner + "@clients.smartsos.local";
+    const cr = await db.q("SELECT * FROM clients WHERE lower(email)=$1 OR lower(name)=lower($2) ORDER BY (lower(email)=$1) DESC LIMIT 1", [email, orgName]);
+    client = cr.rows[0] || null;
+    if (!client) {
+      const ins = await db.q("INSERT INTO clients(name,email,created_by,notes) VALUES($1,$2,NULL,$3) RETURNING *", [orgName, email, "Auto-created from partner key"]);
+      client = ins.rows[0]; newClient = true;
+    }
+  }
+  if (newClient && client) await autoStarterIfNeeded(client.id, "Starter (auto-assigned on key creation)");
+  if (client) {
+    const plan = await getClientLimits(client.id);
+    const cnt = (await db.q("SELECT count(*)::int AS n FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL", [client.id])).rows[0].n;
+    if (plan && cnt >= plan.limits.maxApiKeys) {
+      return res.status(402).json({ error: "api_key_limit_reached", message: `This client's plan (${plan.plan.package.name}) allows ${plan.limits.maxApiKeys} API key(s). Upgrade the package to add more.`, limits: plan.limits });
+    }
+  }
   const apiKey = genApiKey(partner), readToken = genReadToken(), webhookSecret = genWebhookSecret();
-  const r = await db.q(`INSERT INTO partner_keys(key_hash,key_prefix,key_enc,partner,org_name,webhook_url,webhook_secret,read_token,allowed_origins,owner_admin_id)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+  const r = await db.q(`INSERT INTO partner_keys(key_hash,key_prefix,key_enc,partner,org_name,webhook_url,webhook_secret,read_token,allowed_origins,owner_admin_id,client_id)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
     [sha256(apiKey), keyPrefix(apiKey), encrypt(apiKey), partner, orgName, webhookUrl, webhookSecret, readToken, cleanOrigins(req.body?.allowedOrigins),
-     isSuper(req.admin) ? null : req.admin.id]);
+     isSuper(req.admin) ? null : req.admin.id, client?.id || null]);
   await reloadKeys();
-  res.status(201).json({ key: await keyView(r.rows[0], req.admin, await adminNameMap()), apiKey, readToken, webhookSecret });
+  res.status(201).json({ key: await keyView(r.rows[0], req.admin, await adminNameMap()), apiKey, readToken, webhookSecret, client: client ? clientView(client) : null });
 });
 app.get("/api/keys/:id/reveal", requireAdmin, (req, res) => {
   const k = ownKey(req, res); if (!k) return;
@@ -438,6 +555,201 @@ app.post("/api/keys/:id/webhook-test", requireAdmin, async (req, res) => {
 });
 
 // =====================================================================
+// billing admin API (packages, clients, subscriptions, usage)
+// =====================================================================
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function clientVisible(a, c) { return !!a && !!c && (isSuper(a) || c.created_by === a.id); }
+function clientView(c) {
+  return { id: c.id, name: c.name, email: c.email, phone: c.phone || null, status: c.status, notes: c.notes || null,
+    createdBy: c.created_by || null, createdAt: c.created_at, updatedAt: c.updated_at };
+}
+function packageView(p) {
+  return { id: p.id, name: p.name, slug: p.slug, priceMonthly: Number(p.price_monthly), maxDevices: p.max_devices,
+    maxSessions: p.max_sessions, maxStorageGb: Number(p.max_storage_gb), maxApiKeys: p.max_api_keys,
+    maxConcurrent: p.max_concurrent, mediaRetentionDays: p.media_retention_days, features: p.features || {},
+    isActive: p.is_active, createdAt: p.created_at };
+}
+function subscriptionView(s) {
+  const today = dateStr();
+  let status = s.status;
+  if ((status === "active" || status === "pending") && s.end_date < today) status = "expired";
+  else if (status === "active" && s.start_date > today) status = "pending";
+  return { id: s.id, packageId: s.package_id, packageName: s.package_name, packageSlug: s.package_slug,
+    priceMonthly: s.price_monthly != null ? Number(s.price_monthly) : null, startDate: s.start_date, endDate: s.end_date,
+    status, notes: s.notes || null, assignedBy: s.assigned_by || null, createdAt: s.created_at };
+}
+async function listSubscriptions(clientId) {
+  const r = await db.q(`SELECT s.id, s.package_id, s.start_date::text AS start_date, s.end_date::text AS end_date, s.status,
+      s.notes, s.assigned_by, s.created_at, p.name AS package_name, p.slug AS package_slug, p.price_monthly
+    FROM client_subscriptions s JOIN packages p ON p.id = s.package_id
+    WHERE s.client_id=$1 ORDER BY s.start_date DESC, s.created_at DESC`, [clientId]);
+  return r.rows.map(subscriptionView);
+}
+async function getClientRow(id) {
+  if (!UUID_RE.test(String(id || ""))) return null;
+  const r = await db.q("SELECT * FROM clients WHERE id=$1", [id]);
+  return r.rows[0] || null;
+}
+async function clientUsageReport(c) {
+  const plan = await getClientLimits(c.id);
+  const usage = await getCurrentMonthUsage(c.id);
+  const kr = await db.q("SELECT count(*)::int AS n FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL", [c.id]);
+  const concurrent = clientActiveCount(c.id);
+  return {
+    client: clientView(c),
+    plan: plan ? plan.plan : null,
+    limits: plan ? plan.limits : null,
+    usage: { ...usage, concurrent },
+    period: { start: usage.period_start, end: usage.period_end },
+    keyCount: kr.rows[0]?.n || 0,
+    frozen: !plan || c.status !== "active",
+  };
+}
+async function assignSubscription({ clientId, packageId, startDate, endDate, notes, assignedBy }) {
+  await db.q(`UPDATE client_subscriptions SET status='expired'
+    WHERE client_id=$1 AND status IN ('active','pending') AND start_date <= $3::date AND end_date >= $2::date`,
+    [clientId, startDate, endDate]);
+  const today = dateStr();
+  const status = startDate > today ? "pending" : (endDate < today ? "expired" : "active");
+  await db.q(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, assigned_by, notes)
+    VALUES($1,$2,$3,$4,$5,$6,$7)`,
+    [clientId, packageId, startDate, endDate, status, assignedBy || null, notes || null]);
+  return status;
+}
+async function autoStarterIfNeeded(clientId, notes) {
+  const has = await db.q("SELECT 1 FROM client_subscriptions WHERE client_id=$1 LIMIT 1", [clientId]);
+  if (has.rowCount) return;
+  const pk = await db.q("SELECT id FROM packages WHERE slug='starter'");
+  if (!pk.rows[0]) return;
+  const today = dateStr();
+  await db.q(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, notes)
+    VALUES($1,$2,$3,$4,'active',$5)`, [clientId, pk.rows[0].id, today, addDaysStr(today, 30), notes || "Starter (auto-assigned)"]);
+}
+
+app.get("/api/admin/packages", requireAdmin, async (req, res) => {
+  const r = await db.q("SELECT * FROM packages ORDER BY price_monthly, name");
+  res.json({ packages: r.rows.map(packageView) });
+});
+app.get("/api/admin/clients", requireAdmin, async (req, res) => {
+  const sup = isSuper(req.admin);
+  const rows = (await db.q(`SELECT c.* FROM clients c
+    ${sup ? "" : "WHERE c.created_by=$1 OR c.id IN (SELECT k.client_id FROM partner_keys k WHERE k.owner_admin_id=$1 AND k.client_id IS NOT NULL)"}
+    ORDER BY c.created_at DESC`, sup ? [] : [req.admin.id])).rows;
+  const clients = [];
+  for (const c of rows) {
+    const rep = await clientUsageReport(c);
+    let subscription;
+    if (rep.plan) {
+      subscription = { id: rep.plan.subscriptionId, packageName: rep.plan.package.name, packageSlug: rep.plan.package.slug,
+        priceMonthly: rep.plan.package.priceMonthly, startDate: rep.plan.startDate, endDate: rep.plan.endDate, status: rep.plan.status };
+    } else {
+      subscription = (await listSubscriptions(c.id))[0] || null;
+    }
+    clients.push({ ...rep.client, keyCount: rep.keyCount, activePlan: !!rep.plan, subscription, usage: rep.usage, limits: rep.limits });
+  }
+  res.json({ clients });
+});
+app.post("/api/admin/clients", requireAdmin, async (req, res) => {
+  const name = String(req.body?.name || "").trim().slice(0, 120);
+  const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 160);
+  const phone = req.body?.phone ? String(req.body.phone).trim().slice(0, 60) : null;
+  const notes = req.body?.notes ? String(req.body.notes).trim().slice(0, 1000) : null;
+  if (!name) return res.status(400).json({ error: "Client name required" });
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: "Valid email required" });
+  try {
+    const r = await db.q("INSERT INTO clients(name,email,phone,notes,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *",
+      [name, email, phone, notes, isSuper(req.admin) ? null : req.admin.id]);
+    res.status(201).json({ client: clientView(r.rows[0]) });
+  } catch (e) {
+    if (e.code === "23505") return res.status(409).json({ error: "Email already used by another client" });
+    throw e;
+  }
+});
+app.get("/api/admin/clients/:id", requireAdmin, async (req, res) => {
+  const c = await getClientRow(req.params.id);
+  if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
+  const rep = await clientUsageReport(c);
+  const subscriptions = await listSubscriptions(c.id);
+  const names = await adminNameMap();
+  const kr = await db.q("SELECT * FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC", [c.id]);
+  res.json({ ...rep, subscriptions, keys: await Promise.all(kr.rows.map((k) => keyView(k, req.admin, names))) });
+});
+app.patch("/api/admin/clients/:id", requireAdmin, async (req, res) => {
+  const c = await getClientRow(req.params.id);
+  if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
+  const b = req.body || {};
+  const sets = [], vals = [c.id];
+  const add = (col, v) => { vals.push(v); sets.push(col + "=$" + vals.length); };
+  if (typeof b.name === "string" && b.name.trim()) add("name", b.name.trim().slice(0, 120));
+  if (typeof b.email === "string") {
+    const email = b.email.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: "Valid email required" });
+    add("email", email);
+  }
+  if ("phone" in b) add("phone", b.phone ? String(b.phone).trim().slice(0, 60) : null);
+  if ("notes" in b) add("notes", b.notes ? String(b.notes).trim().slice(0, 1000) : null);
+  if (typeof b.status === "string") {
+    if (!["active", "suspended", "deleted"].includes(b.status)) return res.status(400).json({ error: "status must be active, suspended or deleted" });
+    add("status", b.status);
+  }
+  if (!sets.length) return res.json({ client: clientView(c) });
+  try {
+    const r = await db.q("UPDATE clients SET " + sets.join(", ") + ", updated_at=now() WHERE id=$1 RETURNING *", vals);
+    res.json({ client: clientView(r.rows[0]) });
+  } catch (e) {
+    if (e.code === "23505") return res.status(409).json({ error: "Email already used by another client" });
+    throw e;
+  }
+});
+app.post("/api/admin/clients/:id/subscribe", requireAdmin, async (req, res) => {
+  const c = await getClientRow(req.params.id);
+  if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
+  const packageId = String(req.body?.package_id || "");
+  const startDate = String(req.body?.start_date || "");
+  const endDate = String(req.body?.end_date || "");
+  const notes = req.body?.notes ? String(req.body.notes).trim().slice(0, 1000) : null;
+  if (!UUID_RE.test(packageId)) return res.status(400).json({ error: "package_id required" });
+  if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate)) return res.status(400).json({ error: "start_date and end_date must be YYYY-MM-DD" });
+  if (endDate < startDate) return res.status(400).json({ error: "end_date must be on or after start_date" });
+  const pk = await db.q("SELECT id FROM packages WHERE id=$1", [packageId]);
+  if (!pk.rows[0]) return res.status(400).json({ error: "Unknown package" });
+  const status = await assignSubscription({ clientId: c.id, packageId, startDate, endDate, notes, assignedBy: isSuper(req.admin) ? null : req.admin.id });
+  res.status(201).json({ ok: true, status, subscriptions: await listSubscriptions(c.id) });
+});
+app.get("/api/admin/clients/:id/usage", requireAdmin, async (req, res) => {
+  const c = await getClientRow(req.params.id);
+  if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
+  res.json(await clientUsageReport(c));
+});
+app.get("/api/admin/clients/:id/keys", requireAdmin, async (req, res) => {
+  const c = await getClientRow(req.params.id);
+  if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
+  const names = await adminNameMap();
+  const kr = await db.q("SELECT * FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC", [c.id]);
+  res.json({ keys: await Promise.all(kr.rows.map((k) => keyView(k, req.admin, names))) });
+});
+// Client's own read-only plan + usage view.
+app.get("/api/client/me/usage", requireAdmin, async (req, res) => {
+  let cid = null;
+  if (isSuper(req.admin)) {
+    if (req.query.client_id && UUID_RE.test(String(req.query.client_id))) cid = String(req.query.client_id);
+    else return res.status(404).json({ error: "no_client_linked", message: "Pick a client on the Clients page to view usage." });
+  } else {
+    const r = await db.q("SELECT id FROM clients WHERE created_by=$1 ORDER BY created_at LIMIT 1", [req.admin.id]);
+    cid = r.rows[0]?.id || null;
+    if (!cid) {
+      const r2 = await db.q("SELECT client_id FROM partner_keys WHERE owner_admin_id=$1 AND client_id IS NOT NULL LIMIT 1", [req.admin.id]);
+      cid = r2.rows[0]?.client_id || null;
+    }
+  }
+  if (!cid) return res.status(404).json({ error: "no_client_linked", message: "No client account is linked to this login." });
+  const c = await getClientRow(cid);
+  if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
+  res.json(await clientUsageReport(c));
+});
+
+// =====================================================================
 // sessions: native PWA / Android device endpoints
 // =====================================================================
 app.post("/api/sos", async (req, res) => {
@@ -475,6 +787,8 @@ app.post("/api/pwa/sos", async (req, res) => {
   const { org, deviceId, decoyName, lat, lng, acc } = req.body || {};
   const k = keyForOrg(org);
   if (!k) return res.status(404).json({ error: "unknown_org", message: "No enabled organisation with slug '" + (org || "") + "'" });
+  const ev = await evaluateBilling(k, "sos", { deviceId: String(deviceId || "unknown-device").slice(0, 128) });
+  if (ev.deny) return res.status(ev.deny.status).json(ev.deny.body);
   const id = crypto.randomUUID().slice(0, 8);
   const s = {
     id, deviceId: String(deviceId || "unknown-device").slice(0, 128), decoyName: String(decoyName || k.org_name || "App").slice(0, 80),
@@ -485,6 +799,7 @@ app.post("/api/pwa/sos", async (req, res) => {
   if (typeof lat === "number" && typeof lng === "number") s.locations.push({ lat, lng, acc: acc ?? null, ts: Date.now() });
   sessions.set(id, s);
   await persist(s);
+  await recordSessionCreated(k, s);
   if (s.locations.length) bg(db.addLocations(id, s.locations));
   await lkCreateRoom(s.room);
   const lk = await mintFor(s, "device-" + s.deviceId, { canPublish: true, canSubscribe: false });
@@ -567,6 +882,10 @@ async function saveMedia(s, kind, buf, mime, cam) {
     ? { type: "audio", sessionId: s.id, file: name, count: s.audioFiles.length }
     : { type: "video", sessionId: s.id, file: name, cam, count: s.videoFiles.length };
   broadcast(msg);
+  try {
+    const k = s.keyId && keysById.get(s.keyId);
+    if (k && k.client_id) await incrementUsage(k.client_id, { storageBytes: buf.length });
+  } catch (e) { console.error("usage storage record failed", e.message); }
   return name;
 }
 
@@ -585,6 +904,8 @@ app.post("/api/session/:id/audio",
     const s = sessions.get(req.params.id);
     if (!s) return res.status(404).json({ error: "no session" });
     if (!mediaUploadOpen(s)) return uploadClosed(res, s);
+    const ev = await sessionMediaBilling(s);
+    if (ev?.deny) return res.status(ev.deny.status).json(ev.deny.body);
     const { buf, mime } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no audio body" });
     try { const file = await saveMedia(s, "audio", buf, mime); res.json({ ok: true, file, count: s.audioFiles.length }); }
@@ -669,6 +990,8 @@ app.post("/api/session/:id/video",
     const s = sessions.get(req.params.id);
     if (!s) return res.status(404).json({ error: "no session" });
     if (!mediaUploadOpen(s)) return uploadClosed(res, s);
+    const ev = await sessionMediaBilling(s);
+    if (ev?.deny) return res.status(ev.deny.status).json(ev.deny.body);
     const { buf, mime } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no video body" });
     const cam = videoCamSafe(req.query.cam || req.headers["x-sos-cam"] || "cam");
@@ -800,6 +1123,14 @@ const ERR_HINTS = {
   operator_id_required: "Missing operator_id in the request body.",
   "bad kind": "Unknown media kind in the URL — use audio or video.",
   rate_limited: "Too many requests — slow down and retry.",
+  no_client_linked: "This API key is not linked to a client account — assign it to a client in Clients.",
+  plan_expired_or_missing: "The client has no active subscription (expired or not assigned) — assign or renew a package in Clients.",
+  client_suspended: "The client account is suspended — reactivate it in Clients.",
+  session_limit_reached: "The client reached its monthly session limit for its package — upgrade the package or wait for the next month.",
+  storage_limit_reached: "The client reached its monthly storage quota — upgrade the package or free space.",
+  device_limit_reached: "The client reached its monthly device limit — upgrade the package.",
+  concurrent_limit: "The client reached its concurrent active SOS limit — end an active session or upgrade the package.",
+  api_key_limit_reached: "The client reached its package API key limit — upgrade the package.",
 };
 function activityHint(req, res, body) {
   const code = res.statusCode;
@@ -873,7 +1204,7 @@ function notifyPartner(s, event, extra = {}) {
 
 app.get(P + "/ping", requirePartner, (req, res) => res.json({ ok: true, partner: req.partner, org: req.key.org_name }));
 
-app.post(P + "/sessions", requirePartner, async (req, res) => {
+app.post(P + "/sessions", requirePartner, billingGuard("sos"), async (req, res) => {
   const b = req.body || {};
   const ext = b.external_ref ? String(b.external_ref).slice(0, 128) : null;
   if (ext) {
@@ -912,6 +1243,7 @@ app.post(P + "/sessions", requirePartner, async (req, res) => {
   sessions.set(id, s);
   res.locals.sessionId = id;
   await persist(s);
+  await recordSessionCreated(req.key, s);
   if (s.locations.length) bg(db.addLocations(id, s.locations));
   if (s.nearby.length) bg(db.addNearby(id, s.nearby));
   broadcast({ type: "alert", session: publicSession(s) });
@@ -926,7 +1258,7 @@ app.get(P + "/sessions", requirePartner, (req, res) => {
   res.json({ sessions: list.map(partnerView) });
 });
 app.get(P + "/sessions/:id", requirePartner, partnerSession, (req, res) => res.json(partnerView(req.sos)));
-app.post(P + "/sessions/:id/location", requirePartner, partnerSession, (req, res) => {
+app.post(P + "/sessions/:id/location", requirePartner, partnerSession, billingGuard("continue"), (req, res) => {
   const pts = (Array.isArray(req.body?.points) ? req.body.points : [req.body || {}]).slice(0, 100)
     .filter((p) => typeof p.lat === "number" && typeof p.lng === "number")
     .map((p) => ({ lat: p.lat, lng: p.lng, acc: p.acc ?? null, ts: typeof p.ts === "number" ? p.ts : Date.now(), ...(typeof p.speed === "number" ? { speed: p.speed } : {}) }));
@@ -934,11 +1266,11 @@ app.post(P + "/sessions/:id/location", requirePartner, partnerSession, (req, res
   addLocationPoints(req.sos, pts);
   res.json({ ok: true, added: pts.length });
 });
-app.post(P + "/sessions/:id/nearby", requirePartner, partnerSession, (req, res) => {
+app.post(P + "/sessions/:id/nearby", requirePartner, partnerSession, billingGuard("continue"), (req, res) => {
   setNearby(req.sos, Array.isArray(req.body?.devices) ? req.body.devices.slice(0, MAX_NEARBY) : []);
   res.json({ ok: true, count: req.sos.nearby.length });
 });
-app.post(P + "/sessions/:id/events", requirePartner, partnerSession, (req, res) => {
+app.post(P + "/sessions/:id/events", requirePartner, partnerSession, billingGuard("continue"), (req, res) => {
   const s = req.sos;
   const type = String(req.body?.type || "").slice(0, 60);
   if (!type) return res.status(400).json({ error: "type_required" });
@@ -951,7 +1283,7 @@ app.post(P + "/sessions/:id/events", requirePartner, partnerSession, (req, res) 
   broadcast({ type: "status", sessionId: s.id, event: ev, session: publicSession(s) });
   res.json({ ok: true });
 });
-app.post(P + "/sessions/:id/audio", requirePartner, partnerSession,
+app.post(P + "/sessions/:id/audio", requirePartner, partnerSession, billingGuard("media"),
   express.raw({ type: ["audio/*", "application/octet-stream"], limit: "25mb" }), upload.single("audio"),
   async (req, res) => {
     if (!mediaUploadOpen(req.sos)) return uploadClosed(res, req.sos);
@@ -960,7 +1292,7 @@ app.post(P + "/sessions/:id/audio", requirePartner, partnerSession,
     try { res.json({ ok: true, file: await saveMedia(req.sos, "audio", buf, mime) }); }
     catch { res.status(500).json({ error: "write_failed" }); }
   });
-app.post(P + "/sessions/:id/video", requirePartner, partnerSession,
+app.post(P + "/sessions/:id/video", requirePartner, partnerSession, billingGuard("media"),
   express.raw({ type: ["video/*", "application/octet-stream"], limit: "40mb" }), upload.single("video"),
   async (req, res) => {
     if (!mediaUploadOpen(req.sos)) return uploadClosed(res, req.sos);
@@ -974,18 +1306,18 @@ function partnerIdentity(req, s, role, raw) {
   const tag = String(raw || (role === "publisher" ? s.deviceId : "") || "").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) || "anon";
   return (role === "publisher" ? "pub-" : "viewer-") + req.partner + "-" + tag;
 }
-app.post(P + "/sessions/:id/livekit/publisher", requirePartner, partnerSession, async (req, res) => {
+app.post(P + "/sessions/:id/livekit/publisher", requirePartner, partnerSession, billingGuard("continue"), async (req, res) => {
   const s = req.sos;
   if (!s.active) return res.status(409).json({ error: "session_ended", sessionId: s.id });
   res.json(await mintFor(s, partnerIdentity(req, s, "publisher", req.body?.device_id), { canPublish: true, canSubscribe: false }));
 });
-app.post(P + "/sessions/:id/livekit/viewer", requirePartner, partnerSession, async (req, res) => {
+app.post(P + "/sessions/:id/livekit/viewer", requirePartner, partnerSession, billingGuard("continue"), async (req, res) => {
   const s = req.sos;
   if (!s.active) return res.status(409).json({ error: "session_ended", sessionId: s.id });
   if (!req.body?.operator_id) return res.status(400).json({ error: "operator_id_required" });
   res.json(await mintFor(s, partnerIdentity(req, s, "viewer", req.body.operator_id), { canPublish: false, canSubscribe: true }));
 });
-app.post(P + "/sessions/:id/end", requirePartner, partnerSession, (req, res) => {
+app.post(P + "/sessions/:id/end", requirePartner, partnerSession, billingGuard("continue"), (req, res) => {
   const s = req.sos;
   if (s.active) {
     const why = req.body?.reason ? String(req.body.reason).slice(0, 120) : "";
