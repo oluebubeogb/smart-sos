@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Smart SOS</title>
+<title>Smart SOS — Console</title>
+<meta name="robots" content="noindex, nofollow" />
 <link rel="icon" type="image/png" href="/favicon.png" />
 <link rel="icon" href="/favicon.ico" sizes="any" />
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -175,35 +176,11 @@ function injectCSS(){
 
 async function api(path, opts={}){
   const r = await fetch(path, {credentials:"same-origin", headers:{"Content-Type":"application/json"}, ...opts});
-  if(r.status===401){ renderLogin(); throw new Error("unauth"); }
+  if(r.status===401){ location.href="/login"; throw new Error("unauth"); }
   return r.json();
 }
 
-function renderLogin(msg){
-  document.getElementById("app").innerHTML = `
-  <div class="login-wrap"><div class="login">
-    <div class="brand">
-      <img class="mark" src="/icon.png" alt="" style="background:#fff;padding:3px;object-fit:contain">
-      <div><h1>Smart SOS</h1></div>
-    </div>
-    <div class="sub">Admin Console</div>
-    <form onsubmit="doLogin(event)">
-      <label>Username</label>
-      <input id="u" autocomplete="username" autofocus />
-      <label>Password</label>
-      <input id="p" type="password" autocomplete="current-password" />
-      <button class="btn primary" type="submit">Sign in</button>
-      <div class="err">${msg||""}</div>
-    </form>
-  </div></div>`;
-}
-window.doLogin = async (e)=>{
-  if(e) e.preventDefault();
-  const r = await fetch("/api/login",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({username:$("#u").value,password:$("#p").value})});
-  if(r.ok) start(); else renderLogin("Invalid credentials");
-};
-window.logout = async ()=>{ await fetch("/api/logout",{method:"POST",credentials:"same-origin"}); location.reload(); };
+window.logout = async ()=>{ await fetch("/api/logout",{method:"POST",credentials:"same-origin"}); location.href="/login"; };
 
 function renderApp(){
   injectCSS();
@@ -770,11 +747,11 @@ function connectWS(){
 function upsert(s){ const i=sessionsCache.findIndex(x=>x.id===s.id); if(i>=0) sessionsCache[i]=s; else sessionsCache.push(s); }
 
 async function start(){
-  try{ await ssosLoadMe(); }catch{ return renderLogin(); }
+  try{ await ssosLoadMe(); }catch{ location.href="/login"; return; }
   renderApp(); if("Notification" in window) Notification.requestPermission();
   const data = await api("/api/sessions"); sessionsCache=data.sessions; renderList(); connectWS();
 }
-start().catch(()=>renderLogin());
+start().catch(()=>{ location.href="/login"; });
 </script>
 </body>
 </html>

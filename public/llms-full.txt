@@ -1,0 +1,165 @@
+# Smart SOS — Full Documentation (Markdown for LLMs)
+
+> Smart SOS is a personal safety and emergency alert platform. It turns a phone, device or API call into a live SOS session with real-time location tracking, live audio and video over LiveKit, nearby device reports, saved audio/video clips, signed webhooks, and a partner API.
+
+Website: {{BASE}}/
+Docs: {{BASE}}/docs
+Sign in: {{BASE}}/login
+Sign up: {{BASE}}/signup (30-day Starter trial)
+Partner API base URL: {{BASE}}/api/partner/v1
+
+## Overview
+
+A trigger creates an SOS session. Response teams watch sessions in the Smart SOS dashboard, which shows the live map trail, live audio/video, nearby devices, timeline, and saved media. Partner apps can integrate with the Partner API or show a read-only live feed on a website with a read token or the embeddable widget.
+
+## Authentication
+
+- API key: `ssos_live_…`. Server-side only. Send as `X-API-Key: <key>` or `Authorization: Bearer <key>`.
+- Read token: `ssos_pub_…`. Read-only, safe for browsers. Cannot write or mint LiveKit tokens.
+- Webhook signing secret: `whsec_…`. Used to verify `X-SSOS-Signature`.
+- Browser read requests must come from an origin listed in the API key's allowed origins (or `*`).
+- Using a read token on a write call returns `403 read_token_is_read_only`.
+
+## Quick start
+
+1. Sign up or sign in, open Partners & Keys, create an API key, copy API key, read token and webhook secret.
+2. Test the key:
+
+```
+curl {{BASE}}/api/partner/v1/ping -H "X-API-Key: $SSOS_API_KEY"
+```
+
+Response: `{"ok":true,"partner":"yourpartner","org":"Your Organisation"}`
+
+## SOS sessions
+
+### POST /sessions
+
+Starts a new SOS session. Body fields:
+
+- `external_ref` (string): your alert reference. While active, the same reference returns the existing session with `duplicate:true`. An ended reference returns `409 session_ended` unless `force_new:true`.
+- `device_id` (string): device identifier.
+- `lat`, `lng`, `acc` (numbers): optional first location point.
+- `user`, `metadata` (objects): alert subject details. Combined JSON must stay under 16,000 characters (`413 metadata_too_large`).
+- `nearby` (array): up to 25 nearby devices.
+- `callback_url` (HTTPS URL): extra webhook target for session events.
+- `app_id` (string): source app label.
+- `want_livekit` (boolean): return a publisher LiveKit token.
+- `force_new` (boolean): open a new session even if `external_ref` ended before.
+
+Success: `201` with session view including `sessionId`, counts, `mediaUploadOpen`, `mediaUploadUntil`, and `livekit` when requested.
+
+### GET /sessions and GET /sessions/:id
+
+List up to 100 recent sessions for the key, or fetch one session.
+
+## Session updates
+
+- `POST /sessions/:id/location`: body `{ "lat": 6.53, "lng": 3.38, "acc": 15 }` or `{"points":[...]}` (up to 100 points). The trail keeps the latest 500 points.
+- `POST /sessions/:id/nearby`: body `{"devices":[{"name":"Phone","address":"AA:BB..","rssi":-60}]}` (up to 25).
+- `POST /sessions/:id/events`: body `{"type":"check_in","message":"Optional note","data":{}}`. `type` is required (`400 type_required`).
+- `POST /sessions/:id/end`: ends the session, removes live participants, retires the LiveKit room and sends `session.ended`.
+
+These calls need an active client plan but do not count as new sessions.
+
+## Audio and video uploads
+
+Upload self-contained clips of about 60 seconds. Media counts toward the client's total storage.
+
+- Audio: `POST /sessions/:id/audio`, formats `audio/webm` or `audio/mp4`, max 25 MB.
+- Video with sound: `POST /sessions/:id/video?cam=rear|front`, formats `video/webm` or `video/mp4`, max 40 MB.
+
+Example:
+
+```
+curl -X POST "{{BASE}}/api/partner/v1/sessions/a1b2c3d4/audio" \
+  -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: audio/webm" --data-binary @chunk.webm
+
+curl -X POST "{{BASE}}/api/partner/v1/sessions/a1b2c3d4/video?cam=front" \
+  -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: video/webm" --data-binary @clip.webm
+```
+
+LiveKit alone does not save clips: apps must upload complete clips to these endpoints. After the session ends, the same session still accepts media for the post-end upload window (default 15 minutes, `POST_END_UPLOAD_WINDOW_MS`). Later uploads return `409 upload_window_closed`.
+
+## Live audio and video (LiveKit)
+
+- `POST /sessions/:id/livekit/publisher` with `{"device_id":"dev-1"}` returns a publish-only token.
+- `POST /sessions/:id/livekit/viewer` with `{"operator_id":"smart-ops-42"}` returns a subscribe-only token (`400 operator_id_required` if missing).
+- Response: `url`, `room`, `token`, `expiresAt`, `ttlSeconds`, `identity`.
+- Tokens are short-lived (default 15 minutes, `LIVEKIT_TOKEN_TTL_SECONDS`) and bound to the current room `sos-<id>-<epoch>`.
+- Renew by calling the same endpoint again. Reusing the same `device_id` or `operator_id` keeps the identity and replaces the old connection.
+- `409 session_ended` if the session ended; `404 session_not_found` for another key's session.
+- Ending a session removes participants, deletes the room and retires the room epoch, so old tokens cannot rejoin.
+
+## Webhooks
+
+Set a webhook URL on the API key. Events: `session.created`, `session.ended`, `ping`, `usage.warning`. Payload is JSON with `event` plus data; session events include a `session` object. `usage.warning` includes clientId, clientName, metric, label, threshold, percent, used, limit, package, period, subscriptionEnd and overageEnabled.
+
+Headers: `X-SSOS-Event`, `X-SSOS-Signature: sha256=<hex HMAC-SHA256 of raw body>`. Legacy headers `X-NSS-Event` and `X-NSS-Signature` are also sent.
+
+Node verification:
+
+```
+const sig = "sha256=" + crypto.createHmac("sha256", WEBHOOK_SECRET).update(rawBody).digest("hex");
+if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(req.get("X-SSOS-Signature")))) return res.sendStatus(401);
+```
+
+## Display feed and embed widget
+
+Use the read token from an allowed browser origin:
+
+- `GET {{BASE}}/api/partner/v1/feed/sessions?token=ssos_pub_...`
+- `GET {{BASE}}/api/partner/v1/feed/sessions/<id>?token=ssos_pub_...`
+- `GET {{BASE}}/api/partner/v1/feed/stream?token=ssos_pub_...` (Server-Sent Events)
+
+SSE events: `snapshot`, `session.created`, `location`, `nearby`, `event`, `media`, `session.ended`. The stream resumes with `Last-Event-ID` and sends a heartbeat every 25 seconds.
+
+Embed widget:
+
+```
+<div id="sos"></div>
+<script src="{{BASE}}/embed/smart-sos.js"></script>
+<script>SmartSOS.mount(document.getElementById("sos"), { token: "ssos_pub_..." });</script>
+```
+
+## Billing, packages and limits
+
+Billing belongs to the client (organisation), not the API key. All keys of one client share one quota pool. Administrators assign a package with start and end dates.
+
+- Starter: $79/mo — 50 devices, 100 sessions per month, 20 GB storage, 1 API key, 5 concurrent SOS, 7-day media retention.
+- Growth: $249/mo — 300 devices, 500 sessions per month, 100 GB storage, 3 API keys, 15 concurrent SOS, 30-day media retention.
+- Pro: $599/mo — 1500 devices, 2000 sessions per month, 500 GB storage, 10 API keys, 50 concurrent SOS, 90-day media retention.
+
+Storage is all saved media currently on disk for the client, not per month. A nightly job deletes media older than the client's plan retention days and recalculates usage.
+
+Default enforcement is a hard freeze:
+
+- Expired or missing plan, suspended client: new SOS and media return `402`.
+- Session limit reached: new SOS returns `402 session_limit_reached`.
+- Device limit reached: new SOS returns `402 device_limit_reached`.
+- Storage limit reached: media upload returns `402 storage_limit_reached`.
+- Concurrent limit reached: new SOS returns `429 concurrent_limit`.
+- API key limit reached: creating a key returns `402 api_key_limit_reached`.
+
+Overage mode is a per-client toggle set by an administrator. When on, session, device, concurrent and storage limits do not hard-freeze; extra usage is charged at package rates (default $0.50 per extra session, $0.50 per extra device, $2.00 per extra started GB). Plan expiry and suspension still freeze the client. Extra charge totals show in the console.
+
+Usage warnings: at 80% and 95% of any limit Smart SOS sends an email (when SMTP is configured) and a `usage.warning` webhook to enabled keys with webhook URLs. Each warning is sent once per client, month, metric, threshold and channel. Every 402/429 freeze event is logged in partner activity.
+
+## Error codes
+
+- `401 missing_api_key`, `401 invalid_api_key`, `401 api_key_disabled`
+- `403 read_token_is_read_only`, `403 origin_not_allowed`, `403 no_client_linked`
+- `402 plan_expired_or_missing`, `402 client_suspended`, `402 session_limit_reached`, `402 storage_limit_reached`, `402 device_limit_reached`, `402 api_key_limit_reached`
+- `429 concurrent_limit`
+- `409 session_ended`, `409 upload_window_closed`
+- `404 session_not_found`
+- `413 metadata_too_large`
+- `400 lat_lng_required`, `400 type_required`, `400 operator_id_required`
+
+## FAQ
+
+- Where is the API base URL? `{{BASE}}/api/partner/v1`.
+- How do I start an SOS? `POST /sessions` with an API key and JSON body; response returns `sessionId`.
+- How do webhooks work? HTTPS POST with JSON and `X-SSOS-Signature` HMAC.
+- Is storage monthly? No, it is total saved media at any time.
+- How do I sign up? Use {{BASE}}/signup; new accounts get a 30-day Starter trial.

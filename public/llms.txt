@@ -1,0 +1,38 @@
+# Smart SOS
+
+> Smart SOS is a personal safety and emergency alert platform. A trigger creates an SOS session that streams live location, live audio and video, nearby device reports, and saved audio/video clips to a response dashboard, with signed webhooks and a partner API.
+
+Smart SOS is for security companies, campuses, estates, lone workers, NGOs, emergency response teams and product builders. Billing belongs to a client (organisation), and all API keys of a client share one quota pool.
+
+## Key pages
+
+- [Home]({{BASE}}/): product overview, features, packages, FAQ and sign up
+- [Docs]({{BASE}}/docs): full HTML developer documentation (Partner API, webhooks, LiveKit, feed, billing, errors)
+- [Full docs for LLMs]({{BASE}}/llms-full.txt): complete markdown version of the documentation
+- [Sign in]({{BASE}}/login): sign in to the Smart SOS console
+- [Sign up]({{BASE}}/signup): create a client account with a 30-day Starter trial
+
+## Partner API
+
+- Base URL: {{BASE}}/api/partner/v1
+- Auth: secret API key (`ssos_live_…`) in `X-API-Key` or `Authorization: Bearer`. Read token (`ssos_pub_…`) for the browser display feed only.
+- Start SOS: `POST /sessions` with `external_ref`, `device_id`, `lat`, `lng`, `user`, `want_livekit`.
+- Updates: `POST /sessions/:id/location`, `/nearby`, `/events`, `/end`.
+- Media: `POST /sessions/:id/audio` (audio/webm or audio/mp4, max 25 MB) and `POST /sessions/:id/video?cam=rear|front` (video/webm or video/mp4, max 40 MB). Clips are about 60 seconds; after an SOS ends, uploads are accepted for 15 minutes (`POST_END_UPLOAD_WINDOW_MS`).
+- Live A/V: `POST /sessions/:id/livekit/publisher` and `/livekit/viewer` (viewer needs `operator_id`). Tokens default to 15 minutes.
+- Display feed: `GET /feed/sessions`, `/feed/sessions/:id`, `/feed/stream` (SSE) with read token.
+- Embed widget: `{{BASE}}/embed/smart-sos.js`, `SmartSOS.mount(el, { token })`.
+- Webhooks: `session.created`, `session.ended`, `ping`, `usage.warning`. Signature header `X-SSOS-Signature: sha256=<HMAC-SHA256 of raw body>`.
+
+## Packages and limits
+
+- Starter: $79/mo — 50 devices, 100 sessions/month, 20 GB storage, 1 API key, 5 concurrent SOS, 7-day retention.
+- Growth: $249/mo — 300 devices, 500 sessions/month, 100 GB storage, 3 API keys, 15 concurrent SOS, 30-day retention.
+- Pro: $599/mo — 1500 devices, 2000 sessions/month, 500 GB storage, 10 API keys, 50 concurrent SOS, 90-day retention.
+
+Storage is the total saved media for the client at any time, not per month. By default limits hard-freeze with HTTP 402 or 429. An administrator can enable overage mode per client: extra sessions $0.50, extra devices $0.50, extra GB $2.00 (plan expiry and suspension still freeze). Usage warnings go out at 80% and 95% by email and webhook.
+
+## Optional
+
+- [Sitemap]({{BASE}}/sitemap.xml)
+- [robots.txt]({{BASE}}/robots.txt)

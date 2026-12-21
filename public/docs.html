@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Smart SOS API &amp; Integration Docs — Partner API, Webhooks, LiveKit, Billing</title>
+<meta name="description" content="Smart SOS developer documentation: Partner API quick start, authentication, SOS sessions, media uploads, LiveKit live audio and video, signed webhooks, display feed, billing limits, overage mode and error codes." />
+<meta name="keywords" content="Smart SOS API, SOS API docs, emergency alert API, partner API, webhooks, LiveKit SOS, live location API, panic button API, Smart SOS documentation" />
+<meta name="theme-color" content="#0b0e14" />
+<meta name="robots" content="index, follow, max-image-preview:large" />
+<link rel="canonical" href="{{BASE}}/docs" />
+<meta property="og:type" content="article" />
+<meta property="og:site_name" content="Smart SOS" />
+<meta property="og:title" content="Smart SOS API &amp; Integration Docs" />
+<meta property="og:description" content="Learn how to integrate Smart SOS: send SOS alerts, stream live location, audio and video, receive signed webhooks, and manage billing limits." />
+<meta property="og:url" content="{{BASE}}/docs" />
+<meta property="og:image" content="{{BASE}}/icon.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="Smart SOS API &amp; Integration Docs" />
+<meta name="twitter:description" content="Partner API, webhooks, LiveKit live audio and video, feed, billing limits and error codes." />
+<meta name="twitter:image" content="{{BASE}}/icon.png" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="icon" href="/favicon.ico" sizes="any" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<link rel="alternate" type="text/plain" title="LLM summary" href="/llms.txt" />
+<link rel="alternate" type="text/plain" title="LLM full docs" href="/llms-full.txt" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Smart SOS API & Integration Docs",
+  "description": "Developer documentation for the Smart SOS Partner API: authentication, SOS sessions, media uploads, LiveKit live audio and video, webhooks, display feed, billing limits, overage mode and error codes.",
+  "url": "{{BASE}}/docs",
+  "mainEntityOfPage": "{{BASE}}/docs",
+  "inLanguage": "en",
+  "author": {"@type": "Organization", "name": "Smart SOS", "url": "{{BASE}}/"},
+  "publisher": {"@type": "Organization", "name": "Smart SOS", "logo": {"@type": "ImageObject", "url": "{{BASE}}/icon.png"}}
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {"@type": "ListItem", "position": 1, "name": "Home", "item": "{{BASE}}/"},
+    {"@type": "ListItem", "position": 2, "name": "Docs", "item": "{{BASE}}/docs"}
+  ]
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {"@type":"Question","name":"Where is the Smart SOS API base URL?","acceptedAnswer":{"@type":"Answer","text":"The Partner API base URL is {{BASE}}/api/partner/v1. Every write call uses your secret API key in the X-API-Key header or as an Authorization Bearer token."}},
+    {"@type":"Question","name":"How do I start an SOS with the Smart SOS API?","acceptedAnswer":{"@type":"Answer","text":"Send POST {{BASE}}/api/partner/v1/sessions with your API key and a JSON body. Include external_ref, lat and lng, optional user details, and want_livekit:true if you need a live streaming token. The response returns the sessionId."}},
+    {"@type":"Question","name":"How do Smart SOS webhooks work?","acceptedAnswer":{"@type":"Answer","text":"When a webhook URL is set on an API key, Smart SOS sends JSON events such as session.created, session.ended, ping and usage.warning. Each request is signed with HMAC-SHA256 of the raw body in the X-SSOS-Signature header."}},
+    {"@type":"Question","name":"What are the Smart SOS package limits?","acceptedAnswer":{"@type":"Answer","text":"Starter includes 50 devices, 100 sessions per month, 20 GB total storage, 1 API key, 5 concurrent SOS sessions and 7-day retention at $79 per month. Growth includes 300 devices, 500 sessions, 100 GB, 3 keys, 15 concurrent and 30-day retention at $249 per month. Pro includes 1500 devices, 2000 sessions, 500 GB, 10 keys, 50 concurrent and 90-day retention at $599 per month."}},
+    {"@type":"Question","name":"Is Smart SOS storage counted per month?","acceptedAnswer":{"@type":"Answer","text":"No. Storage is counted as the total saved media for the client at any time. Nightly cleanup removes clips older than the plan retention window."}}
+  ]
+}
+</script>
+<style>
+  :root{--bg:#0b0e14;--panel:#121a2a;--panel2:#0f1626;--line:#1e293f;--txt:#eef2f9;--mut:#8898b5;--mut2:#5f6f8c;--accent:#ff4d5e;--accent-soft:rgba(255,77,94,.14);--grn:#35c08a;--warn:#f5b84a}
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,sans-serif;background:radial-gradient(1100px 600px at 85% -10%,#141d30 0%,transparent 60%),var(--bg);color:var(--txt);-webkit-font-smoothing:antialiased;line-height:1.6}
+  a{color:#8fb8ff;text-decoration:none}a:hover{text-decoration:underline}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 20px}
+  header.top{position:sticky;top:0;z-index:20;background:rgba(11,14,20,.85);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .nav{display:flex;align-items:center;gap:8px;height:64px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.3px;font-size:17px;text-decoration:none;color:var(--txt)}
+  .brand img{width:32px;height:32px;border-radius:9px;background:#fff;padding:3px;object-fit:contain}
+  .nav .links{display:flex;gap:4px;margin-left:22px}
+  .nav .links a{padding:8px 11px;border-radius:9px;font-size:13.5px;color:var(--mut);font-weight:500;text-decoration:none}
+  .nav .links a:hover{background:rgba(255,255,255,.05);color:var(--txt)}
+  .nav .sp{flex:1}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--line);background:#182236;color:var(--txt);border-radius:11px;padding:10px 15px;font-size:13.5px;font-weight:600;text-decoration:none;cursor:pointer}
+  .btn:hover{background:#21304b;text-decoration:none}
+  .btn.primary{background:linear-gradient(135deg,#ff4d5e,#d93a49);border-color:transparent;color:#fff}
+  .btn.sm{padding:8px 12px;font-size:12.5px}
+  .hero{padding:48px 0 26px;border-bottom:1px solid var(--line)}
+  .kicker{font-size:11.5px;letter-spacing:.14em;text-transform:uppercase;color:#ff8790;font-weight:700}
+  h1{font-size:clamp(28px,4vw,40px);letter-spacing:-1px;margin:8px 0 10px;font-weight:800}
+  .lead{color:#b6c2d8;max-width:720px;margin:0;font-size:15.5px}
+  .docgrid{display:grid;grid-template-columns:228px 1fr;gap:34px;padding:30px 0 70px}
+  aside.toc{position:sticky;top:84px;align-self:start;font-size:13px}
+  aside.toc b{display:block;color:var(--mut2);font-size:11px;letter-spacing:.1em;text-transform:uppercase;margin-bottom:10px}
+  aside.toc a{display:block;color:var(--mut);padding:5px 8px;border-radius:7px;text-decoration:none}
+  aside.toc a:hover{color:var(--txt);background:rgba(255,255,255,.04)}
+  article h2{font-size:23px;letter-spacing:-.5px;margin:42px 0 12px;padding-top:8px;border-top:1px solid var(--line);font-weight:800}
+  article h2:first-child{margin-top:0;border-top:0;padding-top:0}
+  article h3{font-size:16px;margin:24px 0 8px}
+  article p,article li{color:#c3cee0;font-size:14.5px}
+  article li{margin-bottom:5px}
+  code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.06);padding:2px 6px;border-radius:6px;word-break:break-word}
+  pre{background:#0a0f1b;border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow:auto;font-size:12.5px;line-height:1.55;color:#cfd8e8}
+  pre code{background:none;border:0;padding:0;font-size:inherit}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:12px 0}
+  th{text-align:left;color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em;padding:10px 12px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.02)}
+  td{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.05);vertical-align:top;color:#c3cee0}
+  tr:last-child td{border-bottom:0}
+  .note{background:rgba(255,77,94,.08);border:1px solid rgba(255,77,94,.25);border-radius:12px;padding:13px 15px;font-size:13.5px;margin:14px 0;color:#e6d4d7}
+  .pill{display:inline-block;font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:#182236;color:var(--mut);margin-right:4px}
+  .pill.get{background:rgba(53,192,138,.14);color:#5fd6a6}.pill.post{background:rgba(255,77,94,.14);color:#ff8790}
+  footer{border-top:1px solid var(--line);padding:28px 0 44px;color:var(--mut);font-size:13px}
+  .foot{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+  .foot a{color:var(--mut);text-decoration:none;margin-right:16px}
+  .foot a:hover{color:var(--txt)}
+  @media (max-width:900px){.docgrid{grid-template-columns:1fr}aside.toc{position:static;border:1px solid var(--line);border-radius:12px;padding:12px}.nav .links{display:none}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap nav">
+    <a class="brand" href="/"><img src="/icon.png" alt="Smart SOS logo" width="32" height="32" />Smart SOS</a>
+    <nav class="links" aria-label="Main navigation">
+      <a href="/#features">Features</a>
+      <a href="/#packages">Packages</a>
+      <a href="/docs">Docs</a>
+      <a href="/#faq">FAQ</a>
+    </nav>
+    <div class="sp"></div>
+    <a class="btn sm" href="/login">Sign in</a>
+    <a class="btn primary sm" href="/signup">Sign up free</a>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="hero">
+    <div class="kicker">Documentation</div>
+    <h1>Smart SOS API &amp; integration docs</h1>
+    <p class="lead">Everything you need to add Smart SOS alerts to your app or server: start SOS sessions, stream live location, upload audio and video clips, connect LiveKit live streaming, verify signed webhooks, embed the live feed, and understand package limits.</p>
+  </div>
+
+  <div class="docgrid">
+    <aside class="toc" aria-label="On this page">
+      <b>On this page</b>
+      <a href="#overview">Overview</a>
+      <a href="#quickstart">Quick start</a>
+      <a href="#auth">Authentication</a>
+      <a href="#sessions">SOS sessions</a>
+      <a href="#updates">Location, nearby &amp; events</a>
+      <a href="#media">Audio &amp; video uploads</a>
+      <a href="#livekit">Live audio &amp; video</a>
+      <a href="#webhooks">Webhooks</a>
+      <a href="#feed">Display feed &amp; widget</a>
+      <a href="#billing">Billing &amp; limits</a>
+      <a href="#errors">Error codes</a>
+      <a href="#faq">FAQ</a>
+    </aside>
+
+    <article>
+      <h2 id="overview">Overview</h2>
+      <p>Smart SOS is a personal safety and emergency alert platform. A person triggers an SOS from a phone, a browser test link, or your own product through the Partner API. Smart SOS then creates a <strong>SOS session</strong> that carries:</p>
+      <ul>
+        <li>a live location trail on a map,</li>
+        <li>live audio and video over LiveKit,</li>
+        <li>nearby device reports (Bluetooth and sensors),</li>
+        <li>saved audio and video clips for evidence and history,</li>
+        <li>signed webhook events for your own systems.</li>
+      </ul>
+      <p>Response teams watch sessions in the Smart SOS dashboard. Partner apps can also show a read-only live feed on a website with the read token or the embeddable widget.</p>
+      <p>The Partner API base URL is <code>{{BASE}}/api/partner/v1</code>.</p>
+
+      <h2 id="quickstart">Quick start</h2>
+      <ol>
+        <li><a href="/signup">Create a Smart SOS account</a> or sign in to the <a href="/login">console</a>.</li>
+        <li>Open <strong>Partners &amp; Keys</strong> and create an API key for your organisation. Copy the API key, the read token and the webhook signing secret.</li>
+        <li>Check that the key works:</li>
+      </ol>
+<pre><code>curl {{BASE}}/api/partner/v1/ping \
+  -H "X-API-Key: ssos_live_yourpartner_xxxxxxxxxxxxxxxx"</code></pre>
+      <p>Response: <code>{"ok":true,"partner":"yourpartner","org":"Your Organisation"}</code>.</p>
+      <div class="note"><strong>Keep the API key on your server.</strong> Never put the secret API key in a browser, mobile app bundle or public repository. Browser-side display code must use the read token (<code>ssos_pub_…</code>).</div>
+
+      <h2 id="auth">Authentication</h2>
+      <table>
+        <thead><tr><th>Credential</th><th>Format</th><th>Use it for</th></tr></thead>
+        <tbody>
+          <tr><td>API key</td><td><code>ssos_live_…</code></td><td>Server-side write calls. Send in <code>X-API-Key</code> or as <code>Authorization: Bearer &lt;key&gt;</code>.</td></tr>
+          <tr><td>Read token</td><td><code>ssos_pub_…</code></td><td>Read-only display feed and embed widget in a browser. It cannot write or mint LiveKit tokens.</td></tr>
+          <tr><td>Webhook secret</td><td><code>whsec_…</code></td><td>Verify the <code>X-SSOS-Signature</code> header on webhook requests.</td></tr>
+        </tbody>
+      </table>
+      <p>Browser requests with a read token must come from an origin listed in the key's <strong>Allowed origins</strong>. Add your site origin, or <code>*</code> for any origin.</p>
+      <p>If you send a read token on a write call, the API returns <code>403 read_token_is_read_only</code>.</p>
+
+      <h2 id="sessions">SOS sessions</h2>
+      <h3><span class="pill post">POST</span> /sessions — start an SOS</h3>
+<pre><code>curl -X POST {{BASE}}/api/partner/v1/sessions \
+  -H "X-API-Key: $SSOS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "external_ref": "smart-alert-12345",
+    "device_id": "dev-1",
+    "lat": 6.5244, "lng": 3.3792, "acc": 12,
+    "user": {"name": "Ada", "phone": "+234..."},
+    "want_livekit": true
+  }'</code></pre>
+      <p>Body fields:</p>
+      <table>
+        <thead><tr><th>Field</th><th>Type</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td><code>external_ref</code></td><td>string</td><td>Your alert reference. While the session is active, the same reference returns the existing session with <code>duplicate:true</code>. An ended reference returns <code>409 session_ended</code> unless you pass <code>force_new:true</code>.</td></tr>
+          <tr><td><code>device_id</code></td><td>string</td><td>Device identifier. Used for LiveKit identity and device limits.</td></tr>
+          <tr><td><code>lat</code>, <code>lng</code>, <code>acc</code></td><td>numbers</td><td>Optional first location point.</td></tr>
+          <tr><td><code>user</code>, <code>metadata</code></td><td>object</td><td>Alert subject details. Combined JSON text must stay under 16,000 characters, otherwise <code>413 metadata_too_large</code>.</td></tr>
+          <tr><td><code>nearby</code></td><td>array</td><td>Up to 25 nearby device records.</td></tr>
+          <tr><td><code>callback_url</code></td><td>string</td><td>Extra HTTPS URL for session webhooks.</td></tr>
+          <tr><td><code>app_id</code></td><td>string</td><td>Source app label, for example <code>smart</code>.</td></tr>
+          <tr><td><code>want_livekit</code></td><td>boolean</td><td>Return a publisher LiveKit token with the session.</td></tr>
+          <tr><td><code>force_new</code></td><td>boolean</td><td>Open a new SOS even if <code>external_ref</code> belongs to an ended session.</td></tr>
+        </tbody>
+      </table>
+      <p>A successful call returns <code>201</code> with the session view, including <code>sessionId</code>, counts, <code>mediaUploadOpen</code> and (when requested) <code>livekit</code>.</p>
+      <p><span class="pill get">GET</span> <code>/sessions</code> lists up to 100 recent sessions for the key. <span class="pill get">GET</span> <code>/sessions/:id</code> returns one session.</p>
+
+      <h2 id="updates">Location, nearby &amp; events</h2>
+      <p>While a session is active you can keep it updated. These calls need an active client subscription, but they do not count as a new session.</p>
+      <h3><span class="pill post">POST</span> /sessions/:id/location</h3>
+<pre><code>curl -X POST {{BASE}}/api/partner/v1/sessions/a1b2c3d4/location \
+  -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"lat":6.53,"lng":3.38,"acc":15}
+# or batch: {"points":[{"lat":6.53,"lng":3.38,"ts":1793704196000}]}</code></pre>
+      <p>Send one point or up to 100 points in <code>points</code>. The trail keeps the latest 500 points.</p>
+      <h3><span class="pill post">POST</span> /sessions/:id/nearby</h3>
+      <p>Body: <code>{"devices":[{"name":"Phone","address":"AA:BB..","rssi":-60}]}</code>. Keeps the latest snapshot of up to 25 devices.</p>
+      <h3><span class="pill post">POST</span> /sessions/:id/events</h3>
+      <p>Body: <code>{"type":"check_in","message":"Optional note","data":{"any":"json"}}</code>. Adds a timeline event to the session.</p>
+      <h3><span class="pill post">POST</span> /sessions/:id/end</h3>
+      <p>Ends the session, removes live participants, retires the LiveKit room, and fires the <code>session.ended</code> webhook.</p>
+
+      <h2 id="media">Audio &amp; video uploads</h2>
+      <p>Upload self-contained clips of about 60 seconds. Media is stored on the server and counts toward the client's total storage.</p>
+      <table>
+        <thead><tr><th>Clip</th><th>Endpoint</th><th>Formats</th><th>Max size</th></tr></thead>
+        <tbody>
+          <tr><td>Audio</td><td><span class="pill post">POST</span> <code>/sessions/:id/audio</code></td><td><code>audio/webm</code>, <code>audio/mp4</code></td><td>25 MB</td></tr>
+          <tr><td>Video (with sound)</td><td><span class="pill post">POST</span> <code>/sessions/:id/video?cam=rear</code></td><td><code>video/webm</code>, <code>video/mp4</code></td><td>40 MB</td></tr>
+        </tbody>
+      </table>
+<pre><code>curl -X POST "{{BASE}}/api/partner/v1/sessions/a1b2c3d4/audio" \
+  -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: audio/webm" \
+  --data-binary @chunk.webm
+
+curl -X POST "{{BASE}}/api/partner/v1/sessions/a1b2c3d4/video?cam=front" \
+  -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: video/webm" \
+  --data-binary @clip.webm</code></pre>
+      <p>Video <code>cam</code> is <code>rear</code> or <code>front</code>. LiveKit alone does not create saved clips: your app must upload complete clips to these endpoints, or the session archive stays empty.</p>
+      <p><strong>After the session ends:</strong> the same session accepts audio and video for the post-end upload window (default 15 minutes, <code>POST_END_UPLOAD_WINDOW_MS</code>). Later uploads return <code>409 upload_window_closed</code>. The session view shows <code>mediaUploadOpen</code> and <code>mediaUploadUntil</code>.</p>
+
+      <h2 id="livekit">Live audio &amp; video (LiveKit)</h2>
+      <p>Live watching uses LiveKit. Tokens are short-lived (default 15 minutes, <code>LIVEKIT_TOKEN_TTL_SECONDS</code>) and bound to the session's current room <code>sos-&lt;id&gt;-&lt;epoch&gt;</code>.</p>
+      <h3><span class="pill post">POST</span> /sessions/:id/livekit/publisher</h3>
+      <p>Body: <code>{"device_id":"dev-1"}</code>. Returns a publish-only token for the device.</p>
+      <h3><span class="pill post">POST</span> /sessions/:id/livekit/viewer</h3>
+      <p>Body: <code>{"operator_id":"smart-ops-42"}</code>. Returns a subscribe-only token for an operator.</p>
+      <p>Response fields: <code>url</code>, <code>room</code>, <code>token</code>, <code>expiresAt</code>, <code>ttlSeconds</code>, <code>identity</code>. Renew by calling the same endpoint again. The same <code>device_id</code> or <code>operator_id</code> keeps the same identity; a second connection with the same identity replaces the first. Ended sessions return <code>409 session_ended</code>; another key's session returns <code>404 session_not_found</code>.</p>
+      <p>When a session ends, participants are removed, the room is deleted, the room epoch is retired, and old tokens cannot rejoin.</p>
+
+      <h2 id="webhooks">Webhooks</h2>
+      <p>Set a webhook URL on the API key. Smart SOS sends JSON events signed with the key's webhook secret.</p>
+      <table>
+        <thead><tr><th>Event</th><th>When</th></tr></thead>
+        <tbody>
+          <tr><td><code>session.created</code></td><td>A new SOS session starts.</td></tr>
+          <tr><td><code>session.ended</code></td><td>A session ends from the partner, admin or device.</td></tr>
+          <tr><td><code>ping</code></td><td>Test webhook from the console.</td></tr>
+          <tr><td><code>usage.warning</code></td><td>The client reaches 80% or 95% of a package limit. Payload includes metric, percent, used, limit, package and period.</td></tr>
+        </tbody>
+      </table>
+      <p>Headers: <code>X-SSOS-Event</code> and <code>X-SSOS-Signature: sha256=&lt;hex HMAC of the raw body&gt;</code>. Older integrations also receive <code>X-NSS-Event</code> and <code>X-NSS-Signature</code>.</p>
+<pre><code>// Node verification
+const sig = "sha256=" + crypto.createHmac("sha256", WEBHOOK_SECRET).update(rawBody).digest("hex");
+if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(req.get("X-SSOS-Signature")))) return res.sendStatus(401);</code></pre>
+
+      <h2 id="feed">Display feed &amp; embed widget</h2>
+      <p>Use the read token in a browser that matches an allowed origin.</p>
+<pre><code>GET {{BASE}}/api/partner/v1/feed/sessions?token=ssos_pub_...
+GET {{BASE}}/api/partner/v1/feed/sessions/&lt;id&gt;?token=ssos_pub_...
+GET {{BASE}}/api/partner/v1/feed/stream?token=ssos_pub_...</code></pre>
+      <p><code>/feed/stream</code> is a Server-Sent Events stream. Events: <code>snapshot</code>, <code>session.created</code>, <code>location</code>, <code>nearby</code>, <code>event</code>, <code>media</code>, <code>session.ended</code>. It resumes with <code>Last-Event-ID</code> and sends a heartbeat every 25 seconds.</p>
+      <h3>Drop-in widget</h3>
+<pre><code>&lt;div id="sos"&gt;&lt;/div&gt;
+&lt;script src="{{BASE}}/embed/smart-sos.js"&gt;&lt;/script&gt;
+&lt;script&gt;SmartSOS.mount(document.getElementById("sos"), { token: "ssos_pub_..." });&lt;/script&gt;</code></pre>
+
+      <h2 id="billing">Billing, packages &amp; limits</h2>
+      <p>Billing belongs to the <strong>client</strong> (organisation), not to individual API keys. All keys of one client share one quota pool. Administrators assign a package with a start date and an end date.</p>
+      <table>
+        <thead><tr><th>Package</th><th>Price</th><th>Devices</th><th>Sessions / month</th><th>Storage (total)</th><th>Keys</th><th>Concurrent</th><th>Retention</th></tr></thead>
+        <tbody>
+          <tr><td>Starter</td><td>$79/mo</td><td>50</td><td>100</td><td>20 GB</td><td>1</td><td>5</td><td>7 days</td></tr>
+          <tr><td>Growth</td><td>$249/mo</td><td>300</td><td>500</td><td>100 GB</td><td>3</td><td>15</td><td>30 days</td></tr>
+          <tr><td>Pro</td><td>$599/mo</td><td>1500</td><td>2000</td><td>500 GB</td><td>10</td><td>50</td><td>90 days</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li><strong>Storage is not monthly.</strong> It is the total size of all saved media still on disk for the client. The nightly cleanup deletes clips older than the plan's retention window.</li>
+        <li><strong>Hard freeze (default):</strong> an expired or missing plan blocks new SOS and media with <code>402</code>. Reaching the session, device or storage limit blocks with <code>402</code>. Reaching the concurrent limit returns <code>429</code>. A suspended client is fully frozen.</li>
+        <li><strong>Overage mode (optional, per client):</strong> an administrator can let a client go past its session, device, concurrent and storage limits. Extra usage is charged at the package rates (default $0.50 per extra session, $0.50 per extra device, $2.00 per extra GB). Plan expiry and suspension still freeze the client.</li>
+        <li><strong>Usage warnings:</strong> at 80% and 95% of any limit, Smart SOS sends an email (when SMTP is configured) and a <code>usage.warning</code> webhook. Warnings are recorded once per client, month, metric, threshold and channel.</li>
+      </ul>
+      <p>Existing active sessions can still send location, nearby and event updates while the client is frozen.</p>
+
+      <h2 id="errors">Error codes</h2>
+      <table>
+        <thead><tr><th>HTTP</th><th>Error</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td>401</td><td><code>missing_api_key</code></td><td>No API key was sent.</td></tr>
+          <tr><td>401</td><td><code>invalid_api_key</code></td><td>Key not recognised, rotated or deleted.</td></tr>
+          <tr><td>401</td><td><code>api_key_disabled</code></td><td>The key is disabled or in trash.</td></tr>
+          <tr><td>403</td><td><code>read_token_is_read_only</code></td><td>A read token was used on a write call.</td></tr>
+          <tr><td>403</td><td><code>origin_not_allowed</code></td><td>Browser origin is not in the key's allowed origins.</td></tr>
+          <tr><td>403</td><td><code>no_client_linked</code></td><td>The key is not linked to a client account.</td></tr>
+          <tr><td>402</td><td><code>plan_expired_or_missing</code></td><td>The client has no active subscription.</td></tr>
+          <tr><td>402</td><td><code>client_suspended</code></td><td>The client account is suspended.</td></tr>
+          <tr><td>402</td><td><code>session_limit_reached</code></td><td>Monthly session limit reached and overage is off.</td></tr>
+          <tr><td>402</td><td><code>storage_limit_reached</code></td><td>Total storage limit reached and overage is off.</td></tr>
+          <tr><td>402</td><td><code>device_limit_reached</code></td><td>Monthly device limit reached and overage is off.</td></tr>
+          <tr><td>402</td><td><code>api_key_limit_reached</code></td><td>The package allows fewer API keys.</td></tr>
+          <tr><td>429</td><td><code>concurrent_limit</code></td><td>Too many active SOS sessions at once.</td></tr>
+          <tr><td>409</td><td><code>session_ended</code></td><td>This <code>external_ref</code> belongs to an ended SOS.</td></tr>
+          <tr><td>409</td><td><code>upload_window_closed</code></td><td>The post-end media upload window has closed.</td></tr>
+          <tr><td>404</td><td><code>session_not_found</code></td><td>No such session for this key.</td></tr>
+          <tr><td>413</td><td><code>metadata_too_large</code></td><td><code>user</code> and <code>metadata</code> are too large.</td></tr>
+          <tr><td>400</td><td><code>lat_lng_required</code></td><td>Location body needs numeric <code>lat</code> and <code>lng</code>.</td></tr>
+          <tr><td>400</td><td><code>operator_id_required</code></td><td>Viewer token call needs <code>operator_id</code>.</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="faq">FAQ</h2>
+      <details class="faq" open><summary>Where is the Smart SOS API base URL?</summary><p>The Partner API base URL is <code>{{BASE}}/api/partner/v1</code>. Every write call uses your secret API key in the <code>X-API-Key</code> header or as an <code>Authorization: Bearer</code> token.</p></details>
+      <details class="faq"><summary>How do I start an SOS with the Smart SOS API?</summary><p>Send <code>POST {{BASE}}/api/partner/v1/sessions</code> with your API key and a JSON body. Include <code>external_ref</code>, <code>lat</code> and <code>lng</code>, optional user details, and <code>want_livekit:true</code> if you need a live streaming token. The response returns the <code>sessionId</code>.</p></details>
+      <details class="faq"><summary>How do Smart SOS webhooks work?</summary><p>When a webhook URL is set on an API key, Smart SOS sends JSON events such as <code>session.created</code>, <code>session.ended</code>, <code>ping</code> and <code>usage.warning</code>. Each request is signed with HMAC-SHA256 of the raw body in the <code>X-SSOS-Signature</code> header.</p></details>
+      <details class="faq"><summary>What are the Smart SOS package limits?</summary><p>Starter includes 50 devices, 100 sessions per month, 20 GB total storage, 1 API key, 5 concurrent SOS sessions and 7-day retention at $79 per month. Growth includes 300 devices, 500 sessions, 100 GB, 3 keys, 15 concurrent and 30-day retention at $249 per month. Pro includes 1500 devices, 2000 sessions, 500 GB, 10 keys, 50 concurrent and 90-day retention at $599 per month.</p></details>
+      <details class="faq"><summary>Is Smart SOS storage counted per month?</summary><p>No. Storage is counted as the total saved media for the client at any time. Nightly cleanup removes clips older than the plan retention window.</p></details>
+      <p style="margin-top:26px">For LLM and AI assistants: a plain text summary is at <a href="/llms.txt">/llms.txt</a> and the full markdown docs are at <a href="/llms-full.txt">/llms-full.txt</a>.</p>
+    </article>
+  </div>
+</div>
+
+<footer>
+  <div class="wrap foot">
+    <div>© Smart SOS. Personal safety and emergency response platform.</div>
+    <div>
+      <a href="/">Home</a>
+      <a href="/docs">Docs</a>
+      <a href="/login">Sign in</a>
+      <a href="/signup">Sign up</a>
+      <a href="/llms.txt">llms.txt</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

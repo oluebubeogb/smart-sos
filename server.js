@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import * as db from "./db.js";
 import { getClientLimits, getCurrentMonthUsage, incrementUsage, periodFor, dateStr, addDaysStr } from "./billing.js";
+import { sendMail, smtpConfigured, smtpHint } from "./smtp.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -109,7 +110,8 @@ function envPartnerKeys() {
     const partner = i > 0 ? part.slice(0, i).trim().toLowerCase() : "partner";
     out.push({ partner, key: i > 0 ? part.slice(i + 1).trim() : part });
   }
-  if (process.env.SAFE_CORPS_API_KEY) out.push({ partner: "safecorps", key: process.env.SAFE_CORPS_API_KEY.trim() });
+  const smartKey = process.env.SMART_API_KEY || process.env.SAFE_CORPS_API_KEY;
+  if (smartKey) out.push({ partner: "smart", key: smartKey.trim() });
   for (const k of out) k.webhook = hooks.get(k.partner) || def || null;
   return out;
 }
@@ -117,9 +119,9 @@ await db.legacyImport({
   dataDir: DATA_DIR,
   envKeys: envPartnerKeys(),
   force: process.env.MIGRATE_LEGACY === "1",
-  // Imported keys: webhook secret = the old API key so existing SafeCorps signature checks keep working.
+  // Imported keys: webhook secret = the old API key so existing webhook signature checks keep working.
   makeKeyRow: (k) => ({ prefix: keyPrefix(k.key.includes("_") ? k.key : "legacy_" + k.key), enc: encrypt(k.key),
-    orgName: k.partner === "safecorps" ? "SafeCorps" : k.partner, webhookSecret: k.key, readToken: genReadToken() }),
+    orgName: k.partner === "smart" ? "Smart" : k.partner, webhookSecret: k.key, readToken: genReadToken() }),
 });
 await db.reconcileBilling();
 
@@ -164,7 +166,7 @@ async function distinctDeviceIds(clientId, periodStart) {
 }
 async function evaluateBilling(key, kind, opts = {}) {
   if (!key?.client_id) return { deny: { status: 403, body: { error: "no_client_linked", message: "This API key is not linked to a client account." } } };
-  const cr = await db.q("SELECT id,status,name FROM clients WHERE id=$1", [key.client_id]);
+  const cr = await db.q("SELECT id,status,name,overage_enabled FROM clients WHERE id=$1", [key.client_id]);
   const client = cr.rows[0];
   if (!client || client.status !== "active") return { deny: { status: 402, body: { error: "client_suspended", message: "This client account is suspended or inactive. Contact support." } } };
   if (kind === "continue") return { clientId: key.client_id, client };
@@ -172,25 +174,37 @@ async function evaluateBilling(key, kind, opts = {}) {
   if (!plan) return { deny: { status: 402, body: { error: "plan_expired_or_missing", message: "No active subscription. Contact support to renew or upgrade." } } };
   const usage = await getCurrentMonthUsage(key.client_id);
   const limits = plan.limits;
+  const overageOn = !!client.overage_enabled;
+  const charge = { sessions: 0, devices: 0, amount: 0 };
+  const deny = (status, error, message) => ({ deny: { status, body: { error, message, usage, limits } } });
   if (kind === "sos") {
     // An active duplicate (same external_ref) can still renew tokens without counting as a new SOS.
     const ext = opts.externalRef;
     if (ext) {
       for (const s of sessions.values()) {
-        if (s.keyId === key.id && s.externalRef === ext && s.active) return { clientId: key.client_id, client, plan, usage, duplicateRenewal: true };
+        if (s.keyId === key.id && s.externalRef === ext && s.active) return { clientId: key.client_id, client, plan, usage, overage: null, duplicateRenewal: true };
       }
     }
-    if (usage.sessions_count >= limits.maxSessions) return { deny: { status: 402, body: { error: "session_limit_reached", message: `Monthly session limit (${limits.maxSessions}) reached.`, usage, limits } } };
-    if (clientActiveCount(key.client_id) >= limits.maxConcurrent) return { deny: { status: 429, body: { error: "concurrent_limit", message: "Too many concurrent SOS sessions.", usage, limits } } };
+    if (usage.sessions_count >= limits.maxSessions) {
+      if (overageOn) { charge.sessions += 1; charge.amount += limits.overageSessionPrice; }
+      else return deny(402, "session_limit_reached", `Monthly session limit (${limits.maxSessions}) reached.`);
+    }
+    if (clientActiveCount(key.client_id) >= limits.maxConcurrent) {
+      if (overageOn) { charge.amount += limits.overageSessionPrice; }
+      else return deny(429, "concurrent_limit", "Too many concurrent SOS sessions.");
+    }
     const devId = String(opts.deviceId || "unknown-device").slice(0, 128);
     const devs = await distinctDeviceIds(key.client_id, usage.period_start);
-    if (!devs.includes(devId) && devs.length >= limits.maxDevices) return { deny: { status: 402, body: { error: "device_limit_reached", message: `Monthly device limit (${limits.maxDevices}) reached.`, usage, limits } } };
-    if (usage.storage_bytes >= limits.maxStorageGb * GB) return { deny: { status: 402, body: { error: "storage_limit_reached", message: "Monthly storage quota exceeded.", usage, limits } } };
+    if (!devs.includes(devId) && devs.length >= limits.maxDevices) {
+      if (overageOn) { charge.devices += 1; charge.amount += limits.overageDevicePrice; }
+      else return deny(402, "device_limit_reached", `Monthly device limit (${limits.maxDevices}) reached.`);
+    }
+    if (usage.storage_bytes >= limits.maxStorageGb * GB && !overageOn) return deny(402, "storage_limit_reached", "Storage limit exceeded.");
   }
   if (kind === "media") {
-    if (usage.storage_bytes >= limits.maxStorageGb * GB) return { deny: { status: 402, body: { error: "storage_limit_reached", message: "Monthly storage quota exceeded.", usage, limits } } };
+    if (usage.storage_bytes >= limits.maxStorageGb * GB && !overageOn) return deny(402, "storage_limit_reached", "Storage limit exceeded.");
   }
-  return { clientId: key.client_id, client, plan, usage };
+  return { clientId: key.client_id, client, plan, usage, overage: overageOn ? charge : null };
 }
 function billingGuard(kind) {
   return async (req, res, next) => {
@@ -202,6 +216,7 @@ function billingGuard(kind) {
     req.clientPlan = ev.plan || null;
     req.clientUsage = ev.usage || null;
     req.clientId = ev.clientId;
+    req.billingOverage = ev.overage || null;
     next();
   };
 }
@@ -210,14 +225,190 @@ async function sessionMediaBilling(s) {
   if (!k) return null;
   return await evaluateBilling(k, "media");
 }
-async function recordSessionCreated(key, s) {
+// Record a freeze/limit rejection in partner_activity for non-partner routes (PWA, device uploads).
+function logBillingDeny(key, endpoint, deny, sessionId = null) {
+  if (!key?.id || !deny) return;
+  const body = deny.body || {};
+  const detail = ERR_HINTS[body.error] || body.message || "Blocked by billing";
+  bg(db.q("INSERT INTO partner_activity(key_id,method,endpoint,session_id,status,ip,error,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+    [key.id, "POST", String(endpoint).slice(0, 200), sessionId, deny.status, null, body.error || null, String(detail).slice(0, 300)]));
+}
+const fmtGb = (b) => { b = Number(b || 0); const gb = b / GB; return gb >= 1 ? gb.toFixed(1) + " GB" : (b / 1048576).toFixed(1) + " MB"; };
+async function recordSessionCreated(key, s, overage = null) {
   if (!key?.client_id) return;
   try {
     const { period_start } = periodFor();
     const devs = await distinctDeviceIds(key.client_id, period_start);
-    await incrementUsage(key.client_id, { sessions: 1, devices: devs.length, concurrentPeak: clientActiveCount(key.client_id) });
+    await incrementUsage(key.client_id, {
+      sessions: 1, devices: devs.length, concurrentPeak: clientActiveCount(key.client_id),
+      overageSessions: overage?.sessions || 0, overageDevices: overage?.devices || 0, overageAmount: overage?.amount || 0,
+    });
+    await checkUsageWarnings(key.client_id);
   } catch (e) { console.error("usage record failed", e.message); }
 }
+async function recordStorageUsage(key, bytes) {
+  if (!key?.client_id || !bytes) return;
+  try {
+    const plan = await getClientLimits(key.client_id);
+    if (!plan) return;
+    const usage = await getCurrentMonthUsage(key.client_id);
+    let overageStorageBytes = 0, overageAmount = 0;
+    const limitBytes = plan.limits.maxStorageGb * GB;
+    if (usage.storage_bytes + bytes > limitBytes) {
+      const cr = await db.q("SELECT overage_enabled FROM clients WHERE id=$1", [key.client_id]);
+      if (cr.rows[0]?.overage_enabled) {
+        const prevOver = Math.max(0, usage.storage_bytes - limitBytes);
+        const newOver = Math.max(0, usage.storage_bytes + bytes - limitBytes);
+        const blocks = (o) => (o <= 0 ? 0 : Math.ceil(o / GB));
+        overageStorageBytes = Math.max(0, newOver - prevOver);
+        overageAmount = Math.max(0, blocks(newOver) - blocks(prevOver)) * plan.limits.overageGbPrice;
+      }
+    }
+    await incrementUsage(key.client_id, { overageStorageBytes, overageAmount });
+    await checkUsageWarnings(key.client_id);
+  } catch (e) { console.error("usage storage record failed", e.message); }
+}
+
+// ---------- 80% / 95% usage warnings (email + per-key webhook, deduped per period) ----------
+const FAKE_EMAIL_RE = /@(migrated\.local|clients\.smartsos\.local)$/i;
+async function notifyUsageThreshold(client, plan, usage, m, pct, threshold) {
+  const period = periodFor();
+  const channels = [];
+  if (smtpConfigured() && client.email && !FAKE_EMAIL_RE.test(client.email)) channels.push("email");
+  const hooks = (await db.q("SELECT * FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL AND enabled=true AND webhook_url IS NOT NULL AND webhook_url <> ''", [client.id])).rows;
+  if (hooks.length) channels.push("webhook");
+  if (!channels.length) return;
+  const pctTxt = pct + "%";
+  for (const channel of channels) {
+    const ins = await db.q(`INSERT INTO billing_notifications(client_id, period_start, metric, threshold, channel, status)
+      VALUES($1,$2,$3,$4,$5,'pending')
+      ON CONFLICT (client_id, period_start, metric, threshold, channel) DO NOTHING RETURNING id`,
+      [client.id, period.period_start, m.key, threshold, channel]);
+    if (!ins.rowCount) continue;
+    const nid = ins.rows[0].id;
+    let status = "sent", detail = null;
+    try {
+      if (channel === "email") {
+        const subject = `Smart SOS usage warning: ${m.label} at ${pctTxt} of ${plan.plan.package.name} limit`;
+        const lines = [
+          `Hello ${client.name},`,
+          "",
+          `Your Smart SOS account has reached ${pctTxt} of its ${threshold}% warning level.`,
+          "",
+          `Package: ${plan.plan.package.name} ($ ${plan.plan.package.priceMonthly}/mo)`,
+          `Metric: ${m.label}`,
+          `Used: ${m.fmt(m.used)} of ${m.fmt(m.max)} (${pctTxt})`,
+          `Period: ${period.period_start} to ${period.period_end}`,
+          `Subscription ends: ${plan.plan.endDate}`,
+          "",
+          client.overage_enabled
+            ? "Overage mode is ON. Usage above the plan limit is charged as extra. Upgrade to avoid extra charges."
+            : "When usage reaches the limit, new requests are blocked until the next month or until you upgrade.",
+          "",
+          "Contact Smart SOS support to upgrade your package.",
+        ];
+        await sendMail({ to: client.email, subject, text: lines.join("\n") });
+      } else {
+        const payload = { ts: Date.now(), event: "usage.warning", clientId: client.id, clientName: client.name,
+          metric: m.key, label: m.label, threshold, percent: pct, used: m.used, limit: m.max,
+          package: plan.plan.package.name, period, subscriptionEnd: plan.plan.endDate, overageEnabled: !!client.overage_enabled };
+        const results = [];
+        for (const k of hooks) results.push(await sendWebhook(k, k.webhook_url, "usage.warning", payload));
+        const okCount = results.filter((r) => r.ok).length;
+        if (!okCount) { status = "failed"; detail = results.map((r) => r.error || r.status || "error").join("; ").slice(0, 300); }
+      }
+    } catch (e) { status = "failed"; detail = String(e.message || e).slice(0, 300); }
+    await db.q("UPDATE billing_notifications SET status=$2, detail=$3 WHERE id=$1", [nid, status, detail]).catch(() => {});
+    if (status === "failed") console.error("usage warning failed", client.id, m.key, threshold, channel, detail);
+  }
+}
+async function checkUsageWarnings(clientId) {
+  try {
+    const cr = await db.q("SELECT * FROM clients WHERE id=$1", [clientId]);
+    const client = cr.rows[0];
+    if (!client || client.status !== "active") return;
+    const plan = await getClientLimits(clientId);
+    if (!plan) return;
+    const usage = await getCurrentMonthUsage(clientId);
+    const limits = plan.limits;
+    const keyCount = (await db.q("SELECT count(*)::int AS n FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL", [clientId])).rows[0]?.n || 0;
+    const devs = await distinctDeviceIds(clientId, usage.period_start);
+    const num = (v) => String(v);
+    const metrics = [
+      { key: "sessions", label: "Sessions", used: usage.sessions_count, max: limits.maxSessions, fmt: num },
+      { key: "storage", label: "Storage", used: usage.storage_bytes, max: limits.maxStorageGb * GB, fmt: fmtGb },
+      { key: "devices", label: "Devices", used: devs.length, max: limits.maxDevices, fmt: num },
+      { key: "api_keys", label: "API keys", used: keyCount, max: limits.maxApiKeys, fmt: num },
+      { key: "concurrent", label: "Concurrent SOS", used: usage.concurrent_peak, max: limits.maxConcurrent, fmt: num },
+    ];
+    for (const m of metrics) {
+      if (!(Number(m.max) > 0)) continue;
+      const pct = Math.round(100 * Number(m.used) / Number(m.max));
+      if (pct < 80) continue;
+      for (const threshold of [80, 95]) {
+        if (pct >= threshold) await notifyUsageThreshold(client, plan, usage, m, pct, threshold);
+      }
+    }
+  } catch (e) { console.error("usage warning check failed", e.message); }
+}
+
+// ---------- nightly media retention cleanup ----------
+async function runMediaCleanup(trigger = "scheduled") {
+  const started = Date.now();
+  const rows = (await db.q(`SELECT m.session_id, m.kind, m.rel_path, m.name, m.bytes, s.started_at, k.client_id,
+      COALESCE((SELECT p.media_retention_days FROM client_subscriptions cs JOIN packages p ON p.id=cs.package_id
+        WHERE cs.client_id=k.client_id AND cs.status IN ('active','pending') AND cs.start_date <= CURRENT_DATE AND cs.end_date >= CURRENT_DATE
+        ORDER BY cs.end_date DESC LIMIT 1), NULL) AS retention_days
+    FROM media_files m
+    JOIN sessions s ON s.id=m.session_id
+    LEFT JOIN partner_keys k ON k.id=s.key_id`)).rows;
+  const now = Date.now(), DAY = 86400000;
+  let deleted = 0, bytesFreed = 0, skipped = 0;
+  const affectedClients = new Set(), touchedSessions = new Set();
+  for (const r of rows) {
+    if (r.retention_days == null || !r.started_at) { skipped++; continue; }
+    if (Number(r.started_at) + Number(r.retention_days) * DAY >= now) continue;
+    const rel = String(r.rel_path || "");
+    if (!/^(audio|video)\//.test(rel) || rel.includes("..")) { skipped++; continue; }
+    try { await fsp.unlink(path.join(DATA_DIR, rel)); } catch (e) { if (e.code !== "ENOENT") console.error("cleanup unlink failed", rel, e.message); }
+    await db.q("DELETE FROM media_files WHERE session_id=$1 AND rel_path=$2", [r.session_id, rel]);
+    deleted++; bytesFreed += Number(r.bytes || 0);
+    if (r.client_id) affectedClients.add(r.client_id);
+    touchedSessions.add(r.session_id);
+    const s = sessions.get(r.session_id);
+    if (s) {
+      const listKey = r.kind === "video" ? "videoFiles" : "audioFiles";
+      if (Array.isArray(s[listKey])) s[listKey] = s[listKey].filter((n) => n !== r.name);
+    }
+  }
+  for (const sid of touchedSessions) {
+    for (const dir of [sessionAudioDir(sid), sessionVideoDir(sid)]) { try { await fsp.rmdir(dir); } catch {} }
+  }
+  for (const cid of affectedClients) {
+    const m = await db.q(`SELECT COALESCE(sum(m.bytes),0)::bigint AS bytes FROM media_files m
+      JOIN sessions s ON s.id=m.session_id JOIN partner_keys k ON k.id=s.key_id
+      WHERE k.client_id=$1`, [cid]);
+    await db.q("UPDATE client_usage SET storage_bytes=$2, updated_at=now() WHERE client_id=$1 AND period_start=date_trunc('month', CURRENT_DATE)::date", [cid, Number(m.rows[0]?.bytes || 0)]);
+  }
+  const result = { at: new Date().toISOString(), trigger, scanned: rows.length, deleted, bytesFreed, skipped, ms: Date.now() - started };
+  await db.setMeta("media_cleanup_last", result.at);
+  await db.setMeta("media_cleanup_last_result", JSON.stringify(result));
+  console.log("media cleanup:", JSON.stringify(result));
+  return result;
+}
+const CLEANUP_HOUR = Math.max(0, Math.min(23, Number(process.env.MEDIA_CLEANUP_HOUR ?? 2) || 0));
+async function maybeRunNightlyCleanup() {
+  if (/^(0|false|no|off)$/i.test(String(process.env.MEDIA_CLEANUP_ENABLED ?? "1"))) return;
+  try {
+    const last = await db.getMeta("media_cleanup_last");
+    const lastDay = last ? dateStr(new Date(last)) : null;
+    if (lastDay === dateStr()) return;
+    if (new Date().getHours() < CLEANUP_HOUR) return;
+    await runMediaCleanup("scheduled");
+  } catch (e) { console.error("nightly media cleanup failed", e.message); }
+}
+setInterval(() => { maybeRunNightlyCleanup(); }, 30 * 60 * 1000).unref();
+setTimeout(() => { maybeRunNightlyCleanup(); }, 5000).unref();
 
 // =====================================================================
 // auth
@@ -446,7 +637,8 @@ app.post("/api/keys", requireAdmin, async (req, res) => {
     [sha256(apiKey), keyPrefix(apiKey), encrypt(apiKey), partner, orgName, webhookUrl, webhookSecret, readToken, cleanOrigins(req.body?.allowedOrigins),
      isSuper(req.admin) ? null : req.admin.id, client?.id || null]);
   await reloadKeys();
-  res.status(201).json({ key: await keyView(r.rows[0], req.admin, await adminNameMap()), apiKey, readToken, webhookSecret, client: client ? clientView(client) : null });
+  if (client) await checkUsageWarnings(client.id);
+  res.status(201).json({ key: await keyView(r.rows[0], req.admin, await adminNameMap()), apiKey, readToken, webhookSecret, client: client ? clientView(await getClientRow(client.id)) : null });
 });
 app.get("/api/keys/:id/reveal", requireAdmin, (req, res) => {
   const k = ownKey(req, res); if (!k) return;
@@ -561,14 +753,19 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 function clientVisible(a, c) { return !!a && !!c && (isSuper(a) || c.created_by === a.id); }
 function clientView(c) {
+  const hasLogin = !!(c.login_id && !c.login_deleted_at);
   return { id: c.id, name: c.name, email: c.email, phone: c.phone || null, status: c.status, notes: c.notes || null,
-    createdBy: c.created_by || null, createdAt: c.created_at, updatedAt: c.updated_at };
+    createdBy: c.created_by || null, overageEnabled: !!c.overage_enabled,
+    hasLogin, loginUsername: hasLogin ? c.login_username : null, loginEmail: hasLogin ? c.login_email : null,
+    createdAt: c.created_at, updatedAt: c.updated_at };
 }
+const CLIENT_SELECT = `c.*, a.id AS login_id, a.username AS login_username, a.email AS login_email, a.deleted_at AS login_deleted_at`;
 function packageView(p) {
   return { id: p.id, name: p.name, slug: p.slug, priceMonthly: Number(p.price_monthly), maxDevices: p.max_devices,
     maxSessions: p.max_sessions, maxStorageGb: Number(p.max_storage_gb), maxApiKeys: p.max_api_keys,
     maxConcurrent: p.max_concurrent, mediaRetentionDays: p.media_retention_days, features: p.features || {},
-    isActive: p.is_active, createdAt: p.created_at };
+    overageSessionPrice: Number(p.overage_session_price || 0), overageDevicePrice: Number(p.overage_device_price || 0),
+    overageGbPrice: Number(p.overage_gb_price || 0), isActive: p.is_active, createdAt: p.created_at };
 }
 function subscriptionView(s) {
   const today = dateStr();
@@ -588,7 +785,7 @@ async function listSubscriptions(clientId) {
 }
 async function getClientRow(id) {
   if (!UUID_RE.test(String(id || ""))) return null;
-  const r = await db.q("SELECT * FROM clients WHERE id=$1", [id]);
+  const r = await db.q(`SELECT ${CLIENT_SELECT} FROM clients c LEFT JOIN admins a ON a.id = c.created_by WHERE c.id=$1`, [id]);
   return r.rows[0] || null;
 }
 async function clientUsageReport(c) {
@@ -633,7 +830,7 @@ app.get("/api/admin/packages", requireAdmin, async (req, res) => {
 });
 app.get("/api/admin/clients", requireAdmin, async (req, res) => {
   const sup = isSuper(req.admin);
-  const rows = (await db.q(`SELECT c.* FROM clients c
+  const rows = (await db.q(`SELECT ${CLIENT_SELECT} FROM clients c LEFT JOIN admins a ON a.id = c.created_by
     ${sup ? "" : "WHERE c.created_by=$1 OR c.id IN (SELECT k.client_id FROM partner_keys k WHERE k.owner_admin_id=$1 AND k.client_id IS NOT NULL)"}
     ORDER BY c.created_at DESC`, sup ? [] : [req.admin.id])).rows;
   const clients = [];
@@ -650,21 +847,70 @@ app.get("/api/admin/clients", requireAdmin, async (req, res) => {
   }
   res.json({ clients });
 });
+const LOGIN_USER_RE = /^[a-zA-Z0-9._-]{3,40}$/;
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+async function linkClientKeys(adminId, clientId) {
+  await db.q("UPDATE partner_keys SET owner_admin_id=$1 WHERE client_id=$2 AND owner_admin_id IS NULL", [adminId, clientId]);
+  await db.q(`UPDATE sessions SET owner_admin_id=$1 WHERE owner_admin_id IS NULL AND key_id IN (SELECT id FROM partner_keys WHERE client_id=$2)`, [adminId, clientId]);
+  for (const s of sessions.values()) {
+    if (s.ownerAdminId == null && s.keyId && keysById.get(s.keyId)?.client_id === clientId) s.ownerAdminId = adminId;
+  }
+  await reloadKeys();
+}
 app.post("/api/admin/clients", requireAdmin, async (req, res) => {
   const name = String(req.body?.name || "").trim().slice(0, 120);
   const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 160);
   const phone = req.body?.phone ? String(req.body.phone).trim().slice(0, 60) : null;
   const notes = req.body?.notes ? String(req.body.notes).trim().slice(0, 1000) : null;
+  const username = String(req.body?.username || "").trim();
+  const password = String(req.body?.password || "");
   if (!name) return res.status(400).json({ error: "Client name required" });
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: "Valid email required" });
-  try {
-    const r = await db.q("INSERT INTO clients(name,email,phone,notes,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *",
-      [name, email, phone, notes, isSuper(req.admin) ? null : req.admin.id]);
-    res.status(201).json({ client: clientView(r.rows[0]) });
-  } catch (e) {
-    if (e.code === "23505") return res.status(409).json({ error: "Email already used by another client" });
-    throw e;
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Valid email required" });
+  if (!isSuper(req.admin)) {
+    try {
+      const r = await db.q("INSERT INTO clients(name,email,phone,notes,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id",
+        [name, email, phone, notes, req.admin.id]);
+      return res.status(201).json({ client: clientView(await getClientRow(r.rows[0].id)) });
+    } catch (e) {
+      if (e.code === "23505") return res.status(409).json({ error: "Email already used by another client" });
+      throw e;
+    }
   }
+  // Superadmin: optional login details. The client email is the login email.
+  if (username || password) {
+    if (!LOGIN_USER_RE.test(username)) return res.status(400).json({ error: "Username: 3–40 letters, digits, . _ -" });
+    if (password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" });
+    if (username.toLowerCase() === ADMIN_USER.toLowerCase()) return res.status(409).json({ error: "Username taken" });
+  }
+  const conn = await db.pool.connect();
+  try {
+    await conn.query("BEGIN");
+    const t = await conn.query("SELECT 1 FROM clients WHERE lower(email)=lower($1)", [email]);
+    if (t.rowCount) { await conn.query("ROLLBACK"); return res.status(409).json({ error: "Email already used by another client" }); }
+    let admin = (await conn.query("SELECT * FROM admins WHERE lower(email)=lower($1) FOR UPDATE", [email])).rows[0] || null;
+    if (admin?.deleted_at) { await conn.query("ROLLBACK"); return res.status(409).json({ error: "This email belongs to a deleted admin. Restore it from Trash first." }); }
+    let loginCreated = false;
+    if (!admin && username && password) {
+      try {
+        admin = (await conn.query("INSERT INTO admins(username,email,pass_hash,created_by) VALUES($1,$2,$3,NULL) RETURNING *",
+          [username, email, hashPassword(password)])).rows[0];
+        loginCreated = true;
+      } catch (e) {
+        await conn.query("ROLLBACK");
+        if (e.code === "23505") return res.status(409).json({ error: /email/.test((e.detail || "") + (e.constraint || "")) ? "Email already used by another admin login" : "Username taken" });
+        throw e;
+      }
+    }
+    const ins = await conn.query("INSERT INTO clients(name,email,phone,notes,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id",
+      [name, email, phone, notes, admin ? admin.id : null]);
+    await conn.query("COMMIT");
+    if (admin) await linkClientKeys(admin.id, ins.rows[0].id);
+    res.status(201).json({ client: clientView(await getClientRow(ins.rows[0].id)), loginCreated, loginLinked: !!(admin && !loginCreated) });
+  } catch (e) {
+    await conn.query("ROLLBACK").catch(() => {});
+    if (e.code === "23505") return res.status(409).json({ error: "Email already used" });
+    throw e;
+  } finally { conn.release(); }
 });
 app.get("/api/admin/clients/:id", requireAdmin, async (req, res) => {
   const c = await getClientRow(req.params.id);
@@ -673,7 +919,9 @@ app.get("/api/admin/clients/:id", requireAdmin, async (req, res) => {
   const subscriptions = await listSubscriptions(c.id);
   const names = await adminNameMap();
   const kr = await db.q("SELECT * FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC", [c.id]);
-  res.json({ ...rep, subscriptions, keys: await Promise.all(kr.rows.map((k) => keyView(k, req.admin, names))) });
+  const nr = await db.q("SELECT metric, threshold, channel, status, detail, created_at FROM billing_notifications WHERE client_id=$1 ORDER BY created_at DESC LIMIT 20", [c.id]);
+  res.json({ ...rep, subscriptions, keys: await Promise.all(kr.rows.map((k) => keyView(k, req.admin, names))),
+    notifications: nr.rows.map((n) => ({ metric: n.metric, threshold: n.threshold, channel: n.channel, status: n.status, detail: n.detail, createdAt: n.created_at })) });
 });
 app.patch("/api/admin/clients/:id", requireAdmin, async (req, res) => {
   const c = await getClientRow(req.params.id);
@@ -682,10 +930,16 @@ app.patch("/api/admin/clients/:id", requireAdmin, async (req, res) => {
   const sets = [], vals = [c.id];
   const add = (col, v) => { vals.push(v); sets.push(col + "=$" + vals.length); };
   if (typeof b.name === "string" && b.name.trim()) add("name", b.name.trim().slice(0, 120));
+  let newEmail = null;
   if (typeof b.email === "string") {
     const email = b.email.trim().toLowerCase();
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: "Valid email required" });
-    add("email", email);
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Valid email required" });
+    newEmail = email;
+    if (email !== String(c.email).toLowerCase()) {
+      const dup = await db.q("SELECT 1 FROM clients WHERE lower(email)=lower($1) AND id<>$2", [email, c.id]);
+      if (dup.rowCount) return res.status(409).json({ error: "Email already used by another client" });
+      add("email", email);
+    }
   }
   if ("phone" in b) add("phone", b.phone ? String(b.phone).trim().slice(0, 60) : null);
   if ("notes" in b) add("notes", b.notes ? String(b.notes).trim().slice(0, 1000) : null);
@@ -693,14 +947,99 @@ app.patch("/api/admin/clients/:id", requireAdmin, async (req, res) => {
     if (!["active", "suspended", "deleted"].includes(b.status)) return res.status(400).json({ error: "status must be active, suspended or deleted" });
     add("status", b.status);
   }
+  if (typeof b.overage_enabled === "boolean") add("overage_enabled", b.overage_enabled);
   if (!sets.length) return res.json({ client: clientView(c) });
   try {
-    const r = await db.q("UPDATE clients SET " + sets.join(", ") + ", updated_at=now() WHERE id=$1 RETURNING *", vals);
-    res.json({ client: clientView(r.rows[0]) });
+    // Keep the linked admin login email in sync when the client email changes.
+    if (newEmail && c.login_id && c.login_email && String(c.login_email).toLowerCase() === String(c.email).toLowerCase() && newEmail !== String(c.email).toLowerCase()) {
+      try { await db.q("UPDATE admins SET email=$2 WHERE id=$1", [c.login_id, newEmail]); }
+      catch (e) { if (e.code === "23505") return res.status(409).json({ error: "Email already used by another admin login" }); throw e; }
+    }
+    await db.q("UPDATE clients SET " + sets.join(", ") + ", updated_at=now() WHERE id=$1", vals);
+    res.json({ client: clientView(await getClientRow(c.id)) });
   } catch (e) {
     if (e.code === "23505") return res.status(409).json({ error: "Email already used by another client" });
     throw e;
   }
+});
+// Create or update the client login (admins row). Superadmin only.
+app.post("/api/admin/clients/:id/login", requireAdmin, requireSuper, async (req, res) => {
+  const c = await getClientRow(req.params.id);
+  if (!c) return res.status(404).json({ error: "not found" });
+  const username = String(req.body?.username || "").trim();
+  const password = String(req.body?.password || "");
+  const hasLogin = !!(c.login_id && !c.login_deleted_at);
+  if (username && !LOGIN_USER_RE.test(username)) return res.status(400).json({ error: "Username: 3–40 letters, digits, . _ -" });
+  if (username && username.toLowerCase() === ADMIN_USER.toLowerCase()) return res.status(409).json({ error: "Username taken" });
+  if (password && password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" });
+  let adminId = hasLogin ? c.login_id : null;
+  let created = false;
+  try {
+    if (!adminId) {
+      if (!username) return res.status(400).json({ error: "Username required" });
+      if (!password) return res.status(400).json({ error: "Password required (min 8 characters)" });
+      const existing = (await db.q("SELECT * FROM admins WHERE lower(email)=lower($1)", [c.email])).rows[0];
+      if (existing?.deleted_at) return res.status(409).json({ error: "This email belongs to a deleted admin. Restore it from Trash first." });
+      if (existing) {
+        adminId = existing.id;
+      } else {
+        const r = await db.q("INSERT INTO admins(username,email,pass_hash,created_by) VALUES($1,$2,$3,NULL) RETURNING id",
+          [username, c.email, hashPassword(password)]);
+        adminId = r.rows[0].id; created = true;
+      }
+    }
+    if (!created && (username || password)) {
+      const sets = [], vals = [adminId];
+      if (username) { vals.push(username); sets.push("username=$" + vals.length); }
+      if (password) { vals.push(hashPassword(password)); sets.push("pass_hash=$" + vals.length); sets.push("pw_version=pw_version+1"); }
+      if (sets.length) await db.q("UPDATE admins SET " + sets.join(", ") + " WHERE id=$1", vals);
+    }
+    if (!hasLogin) {
+      await db.q("UPDATE clients SET created_by=$2, updated_at=now() WHERE id=$1", [c.id, adminId]);
+      await linkClientKeys(adminId, c.id);
+    }
+    res.json({ client: clientView(await getClientRow(c.id)) });
+  } catch (e) {
+    if (e.code === "23505") return res.status(409).json({ error: /email/.test((e.detail || "") + (e.constraint || "")) ? "Email already used by another admin login" : "Username taken" });
+    throw e;
+  }
+});
+// Self-service signup: client account + linked admin login (Starter trial, 30 days).
+app.post("/api/signup", async (req, res) => {
+  const name = String(req.body?.name || "").trim().slice(0, 120);
+  const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 160);
+  const username = String(req.body?.username || "").trim();
+  const password = String(req.body?.password || "");
+  if (!name) return res.status(400).json({ error: "Organisation name required" });
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Valid email required" });
+  if (!LOGIN_USER_RE.test(username)) return res.status(400).json({ error: "Username: 3–40 letters, digits, . _ -" });
+  if (password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" });
+  if (username.toLowerCase() === ADMIN_USER.toLowerCase()) return res.status(409).json({ error: "Username taken" });
+  const conn = await db.pool.connect();
+  try {
+    await conn.query("BEGIN");
+    const dupA = (await conn.query("SELECT 1 FROM admins WHERE lower(username)=lower($1) OR lower(email)=lower($2)", [username, email])).rowCount;
+    if (dupA) { await conn.query("ROLLBACK"); return res.status(409).json({ error: "Username or email already has a login. Sign in instead." }); }
+    const dupC = (await conn.query("SELECT 1 FROM clients WHERE lower(email)=lower($1)", [email])).rowCount;
+    if (dupC) { await conn.query("ROLLBACK"); return res.status(409).json({ error: "Email already has a client account. Sign in instead." }); }
+    const a = (await conn.query("INSERT INTO admins(username,email,pass_hash) VALUES($1,$2,$3) RETURNING *",
+      [username, email, hashPassword(password)])).rows[0];
+    const cl = (await conn.query("INSERT INTO clients(name,email,created_by,notes) VALUES($1,$2,$3,$4) RETURNING *",
+      [name, email, a.id, "Self signup"])).rows[0];
+    const pk = (await conn.query("SELECT id FROM packages WHERE slug='starter' AND is_active=true")).rows[0];
+    if (pk) {
+      await conn.query(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, notes)
+        VALUES($1,$2,CURRENT_DATE,(CURRENT_DATE + INTERVAL '30 days')::date,'active',$3)`,
+        [cl.id, pk.id, "Starter trial (30 days, self signup)"]);
+    }
+    await conn.query("COMMIT");
+    res.cookie("sg_session", signCookie({ u: a.id, v: a.pw_version }), COOKIE_OPTS);
+    res.status(201).json({ ok: true, role: "admin" });
+  } catch (e) {
+    await conn.query("ROLLBACK").catch(() => {});
+    if (e.code === "23505") return res.status(409).json({ error: /email/.test((e.detail || "") + (e.constraint || "")) ? "Email already used" : "Username taken" });
+    throw e;
+  } finally { conn.release(); }
 });
 app.post("/api/admin/clients/:id/subscribe", requireAdmin, async (req, res) => {
   const c = await getClientRow(req.params.id);
@@ -728,6 +1067,15 @@ app.get("/api/admin/clients/:id/keys", requireAdmin, async (req, res) => {
   const names = await adminNameMap();
   const kr = await db.q("SELECT * FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC", [c.id]);
   res.json({ keys: await Promise.all(kr.rows.map((k) => keyView(k, req.admin, names))) });
+});
+// Maintenance: media retention cleanup (nightly job status + manual run).
+app.get("/api/admin/maintenance/media-cleanup", requireAdmin, requireSuper, async (req, res) => {
+  const last = await db.getMeta("media_cleanup_last_result");
+  let parsed = null; try { parsed = last ? JSON.parse(last) : null; } catch {}
+  res.json({ last: parsed, cleanupHour: CLEANUP_HOUR, smtpConfigured: smtpConfigured(), smtpIssue: smtpHint() || null });
+});
+app.post("/api/admin/maintenance/media-cleanup", requireAdmin, requireSuper, async (req, res) => {
+  res.json({ result: await runMediaCleanup("manual") });
 });
 // Client's own read-only plan + usage view.
 app.get("/api/client/me/usage", requireAdmin, async (req, res) => {
@@ -788,7 +1136,7 @@ app.post("/api/pwa/sos", async (req, res) => {
   const k = keyForOrg(org);
   if (!k) return res.status(404).json({ error: "unknown_org", message: "No enabled organisation with slug '" + (org || "") + "'" });
   const ev = await evaluateBilling(k, "sos", { deviceId: String(deviceId || "unknown-device").slice(0, 128) });
-  if (ev.deny) return res.status(ev.deny.status).json(ev.deny.body);
+  if (ev.deny) { logBillingDeny(k, "/api/pwa/sos", ev.deny); return res.status(ev.deny.status).json(ev.deny.body); }
   const id = crypto.randomUUID().slice(0, 8);
   const s = {
     id, deviceId: String(deviceId || "unknown-device").slice(0, 128), decoyName: String(decoyName || k.org_name || "App").slice(0, 80),
@@ -799,7 +1147,7 @@ app.post("/api/pwa/sos", async (req, res) => {
   if (typeof lat === "number" && typeof lng === "number") s.locations.push({ lat, lng, acc: acc ?? null, ts: Date.now() });
   sessions.set(id, s);
   await persist(s);
-  await recordSessionCreated(k, s);
+  await recordSessionCreated(k, s, ev.overage);
   if (s.locations.length) bg(db.addLocations(id, s.locations));
   await lkCreateRoom(s.room);
   const lk = await mintFor(s, "device-" + s.deviceId, { canPublish: true, canSubscribe: false });
@@ -882,10 +1230,8 @@ async function saveMedia(s, kind, buf, mime, cam) {
     ? { type: "audio", sessionId: s.id, file: name, count: s.audioFiles.length }
     : { type: "video", sessionId: s.id, file: name, cam, count: s.videoFiles.length };
   broadcast(msg);
-  try {
-    const k = s.keyId && keysById.get(s.keyId);
-    if (k && k.client_id) await incrementUsage(k.client_id, { storageBytes: buf.length });
-  } catch (e) { console.error("usage storage record failed", e.message); }
+  const mk = s.keyId && keysById.get(s.keyId);
+  if (mk) await recordStorageUsage(mk, buf.length);
   return name;
 }
 
@@ -905,7 +1251,7 @@ app.post("/api/session/:id/audio",
     if (!s) return res.status(404).json({ error: "no session" });
     if (!mediaUploadOpen(s)) return uploadClosed(res, s);
     const ev = await sessionMediaBilling(s);
-    if (ev?.deny) return res.status(ev.deny.status).json(ev.deny.body);
+    if (ev?.deny) { const mk = s.keyId && keysById.get(s.keyId); if (mk) logBillingDeny(mk, "/api/session/" + s.id + "/audio", ev.deny, s.id); return res.status(ev.deny.status).json(ev.deny.body); }
     const { buf, mime } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no audio body" });
     try { const file = await saveMedia(s, "audio", buf, mime); res.json({ ok: true, file, count: s.audioFiles.length }); }
@@ -991,7 +1337,7 @@ app.post("/api/session/:id/video",
     if (!s) return res.status(404).json({ error: "no session" });
     if (!mediaUploadOpen(s)) return uploadClosed(res, s);
     const ev = await sessionMediaBilling(s);
-    if (ev?.deny) return res.status(ev.deny.status).json(ev.deny.body);
+    if (ev?.deny) { const mk = s.keyId && keysById.get(s.keyId); if (mk) logBillingDeny(mk, "/api/session/" + s.id + "/video", ev.deny, s.id); return res.status(ev.deny.status).json(ev.deny.body); }
     const { buf, mime } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no video body" });
     const cam = videoCamSafe(req.query.cam || req.headers["x-sos-cam"] || "cam");
@@ -1127,7 +1473,7 @@ const ERR_HINTS = {
   plan_expired_or_missing: "The client has no active subscription (expired or not assigned) — assign or renew a package in Clients.",
   client_suspended: "The client account is suspended — reactivate it in Clients.",
   session_limit_reached: "The client reached its monthly session limit for its package — upgrade the package or wait for the next month.",
-  storage_limit_reached: "The client reached its monthly storage quota — upgrade the package or free space.",
+  storage_limit_reached: "The client reached its storage limit (all saved media, not per month) — upgrade the package or free space.",
   device_limit_reached: "The client reached its monthly device limit — upgrade the package.",
   concurrent_limit: "The client reached its concurrent active SOS limit — end an active session or upgrade the package.",
   api_key_limit_reached: "The client reached its package API key limit — upgrade the package.",
@@ -1243,7 +1589,7 @@ app.post(P + "/sessions", requirePartner, billingGuard("sos"), async (req, res) 
   sessions.set(id, s);
   res.locals.sessionId = id;
   await persist(s);
-  await recordSessionCreated(req.key, s);
+  await recordSessionCreated(req.key, s, req.billingOverage);
   if (s.locations.length) bg(db.addLocations(id, s.locations));
   if (s.nearby.length) bg(db.addNearby(id, s.nearby));
   broadcast({ type: "alert", session: publicSession(s) });
@@ -1512,6 +1858,95 @@ export const __test = { mintToken, isLiveRoom, newRoomName };
 app.get("/healthz", async (req, res) => {
   try { await db.q("SELECT 1"); res.json({ ok: true, db: true }); } catch { res.status(503).json({ ok: false, db: false }); }
 });
+// =====================================================================
+// public site: home, docs, login, signup, robots/sitemap/llms (SEO + LLM readable)
+// =====================================================================
+const PUBLIC_DIR = path.join(__dirname, "public");
+const PUBLIC_URL = String(process.env.PUBLIC_URL || "").replace(/\/+$/, "");
+const htmlEsc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const jsonLd = (obj) => JSON.stringify(obj).replace(/</g, "\\u003c");
+function baseUrl(req) { return PUBLIC_URL || (req.protocol + "://" + req.get("host")); }
+function renderPage(res, file, vars = {}, status = 200) {
+  try {
+    let html = fs.readFileSync(path.join(PUBLIC_DIR, file), "utf8");
+    for (const [k, v] of Object.entries(vars)) html = html.split("{{" + k + "}}").join(String(v));
+    res.status(status).type("html").send(html);
+  } catch (e) { console.error("page render failed", file, e.message); res.status(500).send("Page unavailable"); }
+}
+const PKG_TAGLINES = {
+  starter: "For small teams and single sites",
+  growth: "For growing security operations",
+  pro: "For large networks and high volume",
+};
+function packageCardHtml(p, featured) {
+  const feats = [
+    `${p.maxDevices} devices`,
+    `${p.maxSessions} SOS sessions / month`,
+    `${p.maxStorageGb} GB storage (total saved media)`,
+    `${p.maxApiKeys} API key${p.maxApiKeys === 1 ? "" : "s"}`,
+    `${p.maxConcurrent} concurrent live SOS`,
+    `${p.mediaRetentionDays}-day media retention`,
+  ];
+  return `<article class="pkg-card${featured ? " featured" : ""}">
+    <div class="pkg-top"><h3>${htmlEsc(p.name)}</h3>${featured ? '<span class="pkg-badge">Most popular</span>' : ""}</div>
+    <p class="pkg-tag">${htmlEsc(PKG_TAGLINES[p.slug] || "Smart SOS protection")}</p>
+    <div class="pkg-price">$${Number(p.priceMonthly)}<span>/month</span></div>
+    <ul class="pkg-feats">${feats.map((f) => `<li><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>${htmlEsc(f)}</li>`).join("")}</ul>
+    <a class="btn ${featured ? "primary" : ""}" href="/signup">Get started</a>
+    <p class="pkg-extra">Overage option: $${Number(p.overageSessionPrice)}/extra session · $${Number(p.overageDevicePrice)}/extra device · $${Number(p.overageGbPrice)}/extra GB</p>
+  </article>`;
+}
+function packageOffersLd(packages, base) {
+  return {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    name: "Smart SOS",
+    applicationCategory: "SecurityApplication",
+    operatingSystem: "Web, Android, iOS",
+    url: base + "/",
+    description: "Smart SOS is a personal safety and emergency alert platform with live location tracking, live audio and video, a discreet SOS app, and a partner API for security and response teams.",
+    offers: packages.map((p) => ({
+      "@type": "Offer", name: p.name + " package", price: String(p.priceMonthly), priceCurrency: "USD", url: base + "/signup",
+      description: `${p.maxDevices} devices, ${p.maxSessions} SOS sessions per month, ${p.maxStorageGb} GB storage, ${p.maxApiKeys} API key(s), ${p.maxConcurrent} concurrent SOS, ${p.mediaRetentionDays}-day media retention`,
+    })),
+  };
+}
+app.get("/", async (req, res) => {
+  const base = baseUrl(req);
+  let packages = [];
+  try { packages = (await db.q("SELECT * FROM packages WHERE is_active=true ORDER BY price_monthly, name")).rows.map(packageView); } catch (e) { console.error("home packages failed", e.message); }
+  renderPage(res, "home.html", {
+    BASE: base,
+    PACKAGES: packages.map((p) => packageCardHtml(p, p.slug === "growth")).join("\n"),
+    APP_LD: jsonLd(packageOffersLd(packages, base)),
+    YEAR: String(new Date().getFullYear()),
+  });
+});
+app.get(["/docs", "/docs/"], (req, res) => renderPage(res, "docs.html", { BASE: baseUrl(req) }));
+app.get("/login", async (req, res) => {
+  if (await adminFromCookie(req.cookies?.sg_session)) return res.redirect("/app");
+  renderPage(res, "login.html", { BASE: baseUrl(req) });
+});
+app.get("/signup", async (req, res) => {
+  if (await adminFromCookie(req.cookies?.sg_session)) return res.redirect("/app");
+  renderPage(res, "signup.html", { BASE: baseUrl(req) });
+});
+app.get(["/app", "/app/"], (req, res) => res.sendFile(path.join(PUBLIC_DIR, "app.html")));
+app.get("/robots.txt", (req, res) => {
+  res.type("text/plain").send(`User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /app\n\nSitemap: ${baseUrl(req)}/sitemap.xml\n`);
+});
+app.get("/sitemap.xml", (req, res) => {
+  const base = baseUrl(req), today = dateStr();
+  const urls = [["/", "1.0", "weekly"], ["/docs", "0.9", "weekly"], ["/signup", "0.6", "monthly"], ["/login", "0.3", "monthly"]];
+  res.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    urls.map(([p, pr, cf]) => `  <url><loc>${base}${p}</loc><lastmod>${today}</lastmod><changefreq>${cf}</changefreq><priority>${pr}</priority></url>`).join("\n") + `\n</urlset>\n`);
+});
+for (const f of ["llms.txt", "llms-full.txt"]) {
+  app.get("/" + f, (req, res) => {
+    try { res.type("text/plain").send(fs.readFileSync(path.join(PUBLIC_DIR, f), "utf8").split("{{BASE}}").join(baseUrl(req))); }
+    catch { res.status(404).send("Not found"); }
+  });
+}
 app.use(express.static(path.join(__dirname, "public")));
 app.use((err, req, res, next) => { console.error("error", req.method, req.path, err.message); res.status(err.status || 500).json({ error: err.status ? err.message : "server_error" }); });
 

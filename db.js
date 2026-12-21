@@ -202,34 +202,11 @@ function slugEmail(v) {
   return String(v || "client").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "client";
 }
 
-async function pickPackageForClient(clientId) {
-  const now = new Date();
-  const periodStartMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  const k = await q("SELECT count(*)::int AS n FROM partner_keys WHERE client_id=$1 AND deleted_at IS NULL", [clientId]);
-  const u = await q(`SELECT count(*) FILTER (WHERE s.started_at >= $2)::int AS sessions,
-      count(DISTINCT s.device_id) FILTER (WHERE s.started_at >= $2)::int AS devices
-    FROM partner_keys k JOIN sessions s ON s.key_id=k.id WHERE k.client_id=$1`, [clientId, periodStartMs]);
-  const st = await q(`SELECT COALESCE(sum(m.bytes), 0)::bigint AS bytes FROM media_files m
-    JOIN sessions s ON s.id=m.session_id JOIN partner_keys k ON k.id=s.key_id
-    WHERE k.client_id=$1 AND s.started_at >= $2`, [clientId, periodStartMs]);
-  const pk = (await q("SELECT * FROM packages WHERE is_active=true ORDER BY price_monthly, name")).rows;
-  const need = {
-    keys: k.rows[0]?.n || 0,
-    sessions: u.rows[0]?.sessions || 0,
-    devices: u.rows[0]?.devices || 0,
-    gb: Number(st.rows[0]?.bytes || 0) / (1024 * 1024 * 1024),
-  };
-  const fits = (p) => need.keys <= p.max_api_keys && need.sessions <= p.max_sessions
-    && need.devices <= p.max_devices && need.gb <= Number(p.max_storage_gb);
-  const pick = pk.find(fits) || pk[pk.length - 1];
-  return pick?.slug || null;
-}
-
 /**
  * Idempotent startup alignment so existing admins/keys keep working under billing:
  *  - one client per existing admin (keys owned by that admin are linked)
  *  - one client per remaining (partner, org) group of unlinked keys
- *  - clients with keys and no subscription get the lowest package that fits their usage
+ *  - existing clients with keys and no subscription get the Pro package
  *  - current-month usage is backfilled from existing sessions/media
  */
 export async function reconcileBilling() {
@@ -241,8 +218,17 @@ export async function reconcileBilling() {
         [a.username, a.email, a.id, "Migrated from existing admin account"]);
       c = ins.rows[0] || (await q("SELECT * FROM clients WHERE lower(email)=lower($1) LIMIT 1", [a.email])).rows[0];
     }
-    if (c) await q("UPDATE partner_keys SET client_id=$2 WHERE owner_admin_id=$1 AND client_id IS NULL", [a.id, c.id]);
+    if (c) {
+      if (!c.created_by) { await q("UPDATE clients SET created_by=$2, updated_at=now() WHERE id=$1 AND created_by IS NULL", [c.id, a.id]); c.created_by = a.id; }
+      await q("UPDATE partner_keys SET client_id=$2 WHERE owner_admin_id=$1 AND client_id IS NULL", [a.id, c.id]);
+    }
   }
+
+  // Existing clients that share an email with an admin login are linked to that admin.
+  await q(`UPDATE clients c SET created_by = a.id, updated_at = now()
+    FROM admins a
+    WHERE lower(a.email) = lower(c.email) AND a.deleted_at IS NULL
+      AND (c.created_by IS NULL OR NOT EXISTS (SELECT 1 FROM admins x WHERE x.id = c.created_by AND x.deleted_at IS NULL))`);
 
   const orphans = (await q("SELECT id, partner, org_name, deleted_at FROM partner_keys WHERE client_id IS NULL ORDER BY created_at")).rows;
   const clientByGroup = new Map();
@@ -268,13 +254,13 @@ export async function reconcileBilling() {
   const unsubbed = (await q(`SELECT c.id FROM clients c
     WHERE NOT EXISTS (SELECT 1 FROM client_subscriptions s WHERE s.client_id=c.id)
       AND EXISTS (SELECT 1 FROM partner_keys k WHERE k.client_id=c.id)`)).rows;
-  for (const c of unsubbed) {
-    const slug = await pickPackageForClient(c.id);
-    const pkg = slug && (await q("SELECT id FROM packages WHERE slug=$1", [slug])).rows[0];
-    if (!pkg) continue;
-    await q(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, notes)
-      VALUES($1,$2,CURRENT_DATE,(CURRENT_DATE + INTERVAL '1 year')::date,'active',$3)`,
-      [c.id, pkg.id, "Aligned from existing usage during billing setup"]);
+  const proPkg = (await q("SELECT id FROM packages WHERE slug='pro'")).rows[0];
+  if (proPkg) {
+    for (const c of unsubbed) {
+      await q(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, notes)
+        VALUES($1,$2,CURRENT_DATE,(CURRENT_DATE + INTERVAL '1 year')::date,'active',$3)`,
+        [c.id, proPkg.id, "Aligned from existing usage during billing setup"]);
+    }
   }
 
   const monthStartMs = "(extract(epoch from date_trunc('month', CURRENT_DATE)::timestamptz) * 1000)";
@@ -286,7 +272,7 @@ export async function reconcileBilling() {
       count(DISTINCT s.device_id) FILTER (WHERE s.started_at >= ${monthStartMs})::int,
       COALESCE((
         SELECT sum(m.bytes) FROM media_files m JOIN sessions ms ON ms.id=m.session_id JOIN partner_keys mk ON mk.id=ms.key_id
-        WHERE mk.client_id = k.client_id AND ms.started_at >= ${monthStartMs}
+        WHERE mk.client_id = k.client_id
       ), 0)::bigint,
       0
     FROM partner_keys k JOIN sessions s ON s.key_id=k.id

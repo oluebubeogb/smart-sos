@@ -103,7 +103,7 @@ window.newKey=async(preselect)=>{
   const pc=clients.find(c=>c.id===preselect);
   const opts=clients.map(c=>`<option value="${c.id}" ${c.id===preselect?'selected':''}>${esc(c.name)} (${esc(c.email)})</option>`).join("");
   modal(`<h3>New partner key</h3>
-  <label>Organisation name</label><input id="kOrg" placeholder="e.g. SafeCorps" value="${pc?esc(pc.name):''}">
+  <label>Organisation name</label><input id="kOrg" placeholder="e.g. Smart" value="${pc?esc(pc.name):''}">
   ${clients.length?`<label>Client (billing) <span class="mut">— all keys of a client share one quota</span></label><select id="kClient"><option value="">Auto — ${isSuper()?'find/create client from organisation':'use my client'}</option>${opts}</select>`:''}
   <label>Webhook URL <span class="mut">(optional, https)</span></label><input id="kHook" placeholder="https://partner.example.com/smart-sos/webhook">
   <label>Allowed origins for the display feed <span class="mut">(comma separated, * for any)</span></label><input id="kOrig" placeholder="https://partner.example.com">
@@ -188,7 +188,8 @@ async function renderAccount(el){
         <div class="kv"><span class="k">Plan</span><span class="v">${esc(d.plan.package.name)} · ${fmtMoney(d.plan.package.priceMonthly)}/mo</span></div>
         <div class="kv"><span class="k">Period</span><span class="v">${fmtDate(d.period.start)} – ${fmtDate(d.period.end)}</span></div>
         <div class="kv"><span class="k">Subscription</span><span class="v">${fmtDate(d.plan.startDate)} – ${fmtDate(d.plan.endDate)}</span></div>
-        ${pbar("Sessions",u.sessions_count,l.maxSessions)}${pbar("Devices",u.devices_count,l.maxDevices)}${pbar("Storage",u.storage_bytes,l.maxStorageGb*1073741824,fmtBytes)}${pbar("API Keys",d.keyCount,l.maxApiKeys)}${pbar("Concurrent",u.concurrent,l.maxConcurrent)}`
+        ${pbar("Sessions",u.sessions_count,l.maxSessions)}${pbar("Devices",u.devices_count,l.maxDevices)}${pbar("Storage (all time)",u.storage_bytes,l.maxStorageGb*1073741824,fmtBytes)}${pbar("API Keys",d.keyCount,l.maxApiKeys)}${pbar("Concurrent",u.concurrent,l.maxConcurrent)}
+        ${d.client&&d.client.overageEnabled?`<p class="mut sm">Overage mode is ON. Usage above your limits is charged as extra.${u.overage_amount>0?` Extra charges this month: ${fmtMoney(u.overage_amount)}.`:''}</p>`:''}`
         :`<p class="sm" style="color:#ff6b6b">No active subscription. Contact support to renew or upgrade.</p>`}</div>`;
     }catch{}
   }
@@ -209,7 +210,7 @@ async function renderDocs(el){
   const k=keys[0]||{}; const KEY=k.keyPrefix?k.keyPrefix.replace("…","••••••••"):"ssos_live_<partner>_<32 hex>"; const TOK=k.readToken?mask(k.readToken):"ssos_pub_<24 hex>";
   const P=host+"/api/partner/v1";
   el.innerHTML=`<div class="page docs"><h2>Docs</h2>
-  <p class="mut">Integration guide for your partners. Keys below are masked — use <b>Partners &amp; Keys → Manage → Reveal</b> to copy the real values.${keys.length>1?` Showing <b>${esc(k.orgName)}</b>.`:''}</p>
+  <p class="mut">Integration guide for your partners. Keys below are masked — use <b>Partners &amp; Keys → Manage → Reveal</b> to copy the real values.${keys.length>1?` Showing <b>${esc(k.orgName)}</b>.`:''} Public, SEO-friendly docs: <a href="/docs" target="_blank" rel="noopener">/docs</a> · LLM summary: <a href="/llms.txt" target="_blank" rel="noopener">/llms.txt</a></p>
   <div class="card"><h3>Test link &amp; saved clips</h3>
   <p class="sm">Test without code: <code>${location.origin}/pwa?org=${esc(k.partner||'your-org')}</code> opens the SOS test PWA as this organisation (no API key in the browser) — live A/V plus ~60s saved audio/video land on its sessions.</p>
   <p class="sm"><b>LiveKit alone does not create saved chunks.</b> Apps must POST ~60s complete WebM/MP4 clips to <code>/sessions/:id/audio</code> (≤25MB) and <code>/sessions/:id/video</code> (≤40MB), or archives stay empty.</p></div>
@@ -255,14 +256,14 @@ es.addEventListener("session.ended",  e =&gt; upsert(JSON.parse(e.data).session)
   <p class="sm">Tokens are short-lived (default <b>15 min</b>, <code>LIVEKIT_TOKEN_TTL_SECONDS</code>) and bound to the session's current room <code>sos-&lt;id&gt;-&lt;epoch&gt;</code>. Always use the <code>url</code>/<code>room</code> from the latest response; renew ~1–2 min before <code>expiresAt</code> (needed only to (re)connect).</p>
 <pre># create with live publish credentials
 curl -X POST ${P}/sessions -H "X-API-Key: ${KEY}" -H "Content-Type: application/json" \\
-  -d '{"external_ref":"sc-alert-12345","device_id":"dev-1","want_livekit":true}'
+  -d '{"external_ref":"smart-alert-12345","device_id":"dev-1","want_livekit":true}'
 # → 201 {"sessionId":"a1b2c3d4", ..., "livekit":{"url":"wss://…","room":"sos-a1b2c3d4-…","token":"&lt;JWT&gt;","expiresAt":1793704196000,"ttlSeconds":900,"identity":"…"}}
 
 # publisher token / renewal (publish-only)
 curl -X POST ${P}/sessions/a1b2c3d4/livekit/publisher -H "X-API-Key: ${KEY}" -H "Content-Type: application/json" -d '{"device_id":"dev-1"}'
 
 # viewer token / renewal (subscribe-only) — operator_id required
-curl -X POST ${P}/sessions/a1b2c3d4/livekit/viewer -H "X-API-Key: ${KEY}" -H "Content-Type: application/json" -d '{"operator_id":"sc-ops-42"}'
+curl -X POST ${P}/sessions/a1b2c3d4/livekit/viewer -H "X-API-Key: ${KEY}" -H "Content-Type: application/json" -d '{"operator_id":"smart-ops-42"}'
 # → {"url","room","token","expiresAt","ttlSeconds","identity"}</pre>
   <ul class="sm">
   <li>Renew by calling the same endpoint again; the same <code>device_id</code> / <code>operator_id</code> keeps the same identity (a second connection with the same identity replaces the first — add a tab nonce if needed).</li>
@@ -290,35 +291,62 @@ async function renderClients(el){
   el.innerHTML=`<div class="page"><div class="ph"><h2>Clients</h2><div class="sp"></div><button class="btn primary" onclick="newClient()">+ New client</button></div><div id="clBody" class="mut">Loading…</div></div>`;
   const {clients}=await j("/api/admin/clients");
   if(!clients.length){ $("#clBody").innerHTML=`<div class="emptybox">No clients yet. Existing admins and partner keys are aligned on first start; add a client to assign a package.</div>`; return; }
-  $("#clBody").innerHTML=`<table class="tbl"><thead><tr><th>Client</th><th>Package</th><th>Usage this month</th><th>Keys</th><th>Status</th><th></th></tr></thead><tbody>
+  const sup=isSuper();
+  $("#clBody").innerHTML=`<table class="tbl"><thead><tr><th>Client</th><th>Username</th><th>Password</th><th>Package</th><th>Usage</th><th>Keys</th><th>Status</th><th></th></tr></thead><tbody>
   ${clients.map(c=>{
     const sub=c.subscription, u=c.usage, l=c.limits;
     const planTxt = c.activePlan && sub ? `${esc(sub.packageName)} <span class="mut">· ${fmtMoney(sub.priceMonthly)}/mo</span><div class="mut sm">until ${fmtDate(sub.endDate)}</div>`
       : sub ? `${esc(sub.packageName)} <span class="mut">· ${esc(sub.status)}</span><div class="mut sm">ended ${fmtDate(sub.endDate)}</div>`
       : '<span class="mut">No package</span>';
+    const userCell = c.hasLogin
+      ? `<b>${esc(c.loginUsername||'')}</b><div class="mut sm">${esc(c.loginEmail||c.email)}</div>`
+      : sup ? `<input class="mini" id="lu-${c.id}" placeholder="username" autocomplete="off">` : '<span class="mut">—</span>';
+    const passCell = c.hasLogin
+      ? (sup ? `<span class="mut">••••••••</span> <button class="btn sm" onclick="setClientLogin('${c.id}','${esc(c.loginUsername||'')}')">Change</button>` : '<span class="mut">••••••••</span>')
+      : sup ? `<input class="mini" id="lp-${c.id}" type="password" placeholder="Set password" autocomplete="new-password"> <button class="btn sm" onclick="saveClientLogin('${c.id}')">Create login</button>` : '<span class="mut">—</span>';
     return `<tr>
       <td><b>${esc(c.name)}</b><div class="mut sm">${esc(c.email)}</div></td>
+      <td class="sm">${userCell}</td>
+      <td class="sm">${passCell}</td>
       <td class="sm">${planTxt}</td>
-      <td class="sm">${l?`${u.sessions_count} / ${l.maxSessions} sessions<div class="mut">${fmtBytes(u.storage_bytes)} / ${l.maxStorageGb} GB</div>`:'<span class="mut">—</span>'}</td>
-      <td>${c.keyCount}</td>
+      <td class="sm">${l?`${u.sessions_count} / ${l.maxSessions} sessions this month<div class="mut">${fmtBytes(u.storage_bytes)} / ${l.maxStorageGb} GB storage (total)</div>`:'<span class="mut">—</span>'}</td>
+      <td>${c.keyCount}${c.overageEnabled?' <span class="pill warn">Overage</span>':''}</td>
       <td>${planChip(c.status)} ${c.activePlan?'<span class="pill ok">Plan active</span>':'<span class="pill bad">Frozen</span>'}</td>
       <td class="acts"><button class="btn sm" onclick="openClient('${c.id}')">Open</button></td></tr>`;
-  }).join("")}</tbody></table>`;
+  }).join("")}</tbody></table>
+  <p class="mut sm">Client login uses the client email as the email address.${sup?' Clients with no admin login show blank username and password fields to fill in.':''}</p>`;
 }
+window.saveClientLogin=async(id)=>{
+  try{ await j(`/api/admin/clients/${id}/login`,{method:"POST",body:JSON.stringify({username:$("#lu-"+id).value,password:$("#lp-"+id).value})}); window.__rerender(); }
+  catch(e){ alert(e.message); }
+};
+window.setClientLogin=(id,username)=>modal(`<h3>Client login</h3>
+  <label>Username</label><input id="lU" value="${esc(username||'')}" autocomplete="off">
+  <label>New password <span class="mut">(min 8, leave blank to keep the current one)</span></label><input id="lP" type="password" autocomplete="new-password">
+  <p class="mut sm">The client signs in with this username or the client email.</p>
+  <div class="err" id="lErr"></div><button class="btn primary" onclick="saveClientLoginModal('${id}')">Save login</button>`);
+window.saveClientLoginModal=async(id)=>{
+  try{ await j(`/api/admin/clients/${id}/login`,{method:"POST",body:JSON.stringify({username:$("#lU").value,password:$("#lP").value})}); closeModal(); window.__rerender(); }
+  catch(e){ $("#lErr").textContent=e.message; }
+};
 window.openClient=(id)=>{ SSOS.page='client'; SSOS.clientId=id; SSOS.clientTab='overview'; window.__rerender(); };
 window.backClients=()=>{ SSOS.page='clients'; SSOS.clientId=null; window.__rerender(); };
 window.setClientTab=(t)=>{ SSOS.clientTab=t; window.__rerender(); };
 window.newClient=()=>modal(`<h3>New client</h3>
-  <label>Name</label><input id="clName" placeholder="e.g. SafeCorps">
-  <label>Email</label><input id="clEmail" type="email" placeholder="billing@example.com">
+  <label>Organisation name</label><input id="clName" placeholder="e.g. Smart">
+  <label>Email <span class="mut">— also used as the client login email</span></label><input id="clEmail" type="email" placeholder="billing@example.com">
+  ${isSuper()?`<label>Username <span class="mut">(client login)</span></label><input id="clUser" placeholder="e.g. smart-ops" autocomplete="off">
+  <label>Password <span class="mut">(min 8; leave blank to set later)</span></label><input id="clPass" type="password" autocomplete="new-password">`:''}
   <label>Phone <span class="mut">(optional)</span></label><input id="clPhone">
   <label>Notes <span class="mut">(optional)</span></label><input id="clNotes">
+  <p class="mut sm">If an admin already uses this email, the client is linked to that login.</p>
   <div class="err" id="clErr"></div><button class="btn primary" onclick="createClient()">Create client</button>`);
-window.createClient=async()=>{ try{ const d=await j("/api/admin/clients",{method:"POST",body:JSON.stringify({name:$("#clName").value,email:$("#clEmail").value,phone:$("#clPhone").value,notes:$("#clNotes").value})}); closeModal(); openClient(d.client.id); }catch(e){ $("#clErr").textContent=e.message; } };
+window.createClient=async()=>{ try{ const d=await j("/api/admin/clients",{method:"POST",body:JSON.stringify({name:$("#clName").value,email:$("#clEmail").value,phone:$("#clPhone").value,notes:$("#clNotes").value,username:isSuper()?$("#clUser").value:"",password:isSuper()?$("#clPass").value:""})}); closeModal(); openClient(d.client.id); }catch(e){ $("#clErr").textContent=e.message; } };
 window.editClient=(id)=>{ const c=(window.__clientDetail||{}).client; if(!c) return;
   modal(`<h3>Edit client</h3><label>Name</label><input id="clName" value="${esc(c.name)}"><label>Email</label><input id="clEmail" type="email" value="${esc(c.email)}"><label>Phone</label><input id="clPhone" value="${esc(c.phone||'')}"><label>Notes</label><input id="clNotes" value="${esc(c.notes||'')}"><div class="err" id="clErr"></div><button class="btn primary" onclick="saveClient('${id}')">Save</button>`); };
 window.saveClient=async(id)=>{ try{ await j(`/api/admin/clients/${id}`,{method:"PATCH",body:JSON.stringify({name:$("#clName").value,email:$("#clEmail").value,phone:$("#clPhone").value,notes:$("#clNotes").value})}); closeModal(); window.__rerender(); }catch(e){ $("#clErr").textContent=e.message; } };
 window.setClientStatus=async(id,st)=>{ if(!confirm(st==='suspended'?"Suspend this client? All its API calls freeze until you reactivate it.":"Activate this client?")) return; try{ await j(`/api/admin/clients/${id}`,{method:"PATCH",body:JSON.stringify({status:st})}); window.__rerender(); }catch(e){ alert(e.message); } };
+window.toggleOverage=async(id,on)=>{ if(!confirm(on?"Turn overage mode ON? This client can go past its limits and is charged extra for each extra session, device and GB.":"Turn overage mode OFF? Limits will hard-freeze this client again.")) return; try{ await j(`/api/admin/clients/${id}`,{method:"PATCH",body:JSON.stringify({overage_enabled:on})}); window.__rerender(); }catch(e){ alert(e.message); } };
 window.assignPkg=async(id)=>{ try{ await j(`/api/admin/clients/${id}/subscribe`,{method:"POST",body:JSON.stringify({package_id:$("#pkSel").value,start_date:$("#pkStart").value,end_date:$("#pkEnd").value,notes:$("#pkNotes").value})}); window.__rerender(); }catch(e){ $("#pkErr").textContent=e.message; } };
 async function renderClient(el, id){
   el.innerHTML=`<div class="page"><div class="mut">Loading…</div></div>`;
@@ -332,6 +360,17 @@ async function renderClient(el, id){
   let body="";
   if(tab==='overview'){
     const plan=d.plan;
+    const loginCard=`<div class="card"><h3>Client login</h3>
+      ${c.hasLogin?`<div class="kv"><span class="k">Username</span><span class="v">${esc(c.loginUsername||'—')}</span></div>
+      <div class="kv"><span class="k">Email (login)</span><span class="v">${esc(c.loginEmail||c.email)}</span></div>
+      <div class="kv"><span class="k">Password</span><span class="v">••••••••</span></div>
+      ${isSuper()?`<div class="row"><button class="btn sm" onclick="setClientLogin('${c.id}','${esc(c.loginUsername||'')}')">Change username / password</button></div>`:''}`
+      :`<p class="sm" style="color:#f5b84a">This client has no login yet.</p>
+      ${isSuper()?`<label>Username</label><input id="clLoginUser" placeholder="username" autocomplete="off">
+      <label>Password <span class="mut">(min 8)</span></label><input id="clLoginPass" type="password" autocomplete="new-password">
+      <div class="err" id="clLoginErr"></div>
+      <div class="row"><button class="btn sm primary" onclick="createClientLogin('${c.id}')">Create login</button></div>`
+      :'<p class="mut sm">Ask the superadmin to create your login.</p>'}`}</div>`;
     body=`<div class="grid2">
       <div class="card"><h3>Client</h3>
         <div class="kv"><span class="k">Email</span><span class="v">${esc(c.email)}</span></div>
@@ -341,8 +380,14 @@ async function renderClient(el, id){
       <div class="card"><h3>Current package</h3>
         ${plan?`<div class="kv"><span class="k">Plan</span><span class="v">${esc(plan.package.name)} · ${fmtMoney(plan.package.priceMonthly)}/mo</span></div>
         <div class="kv"><span class="k">Period</span><span class="v">${fmtDate(plan.startDate)} – ${fmtDate(plan.endDate)}</span></div>
-        <div class="kv"><span class="k">Status</span><span class="v">${planChip(plan.status)}</span></div>`
-        :`<p class="sm" style="color:#ff6b6b">No active subscription. API calls for this client are frozen (402).</p>`}</div></div>
+        <div class="kv"><span class="k">Status</span><span class="v">${planChip(plan.status)}</span></div>
+        <div class="kv"><span class="k">Overage mode</span><span class="v">${c.overageEnabled?'<span class="pill warn">ON</span>':'<span class="pill ended">OFF</span>'}</span></div>
+        <div class="row">${c.overageEnabled?`<button class="btn sm" onclick="toggleOverage('${c.id}',false)">Turn overage OFF</button>`:`<button class="btn sm warn" onclick="toggleOverage('${c.id}',true)">Turn overage ON</button>`}</div>
+        <p class="mut sm" style="margin-top:10px">${c.overageEnabled?'Extra usage is allowed and charged extra.':'At a limit, new requests are blocked (hard freeze).'}</p>`
+        :`<p class="sm" style="color:#ff6b6b">No active subscription. API calls for this client are frozen (402).</p>
+        <div class="kv"><span class="k">Overage mode</span><span class="v">${c.overageEnabled?'<span class="pill warn">ON</span>':'<span class="pill ended">OFF</span>'}</span></div>
+        <div class="row">${c.overageEnabled?`<button class="btn sm" onclick="toggleOverage('${c.id}',false)">Turn overage OFF</button>`:`<button class="btn sm warn" onclick="toggleOverage('${c.id}',true)">Turn overage ON</button>`}</div>`}</div></div>
+      ${loginCard}
       <div class="card"><h3>Assign package</h3>
         <label>Package</label><select id="pkSel">${pk.packages.map(p=>`<option value="${p.id}">${esc(p.name)} — ${fmtMoney(p.priceMonthly)}/mo · ${p.maxSessions} sessions · ${p.maxApiKeys} key(s)</option>`).join("")}</select>
         <div class="row"><div style="flex:1"><label>Start date</label><input id="pkStart" type="date" value="${todayStr()}"></div><div style="flex:1"><label>End date</label><input id="pkEnd" type="date" value="${addDays(todayStr(),365)}"></div></div>
@@ -361,11 +406,18 @@ async function renderClient(el, id){
       <div class="kv"><span class="k">Subscription</span><span class="v">${fmtDate(d.plan.startDate)} – ${fmtDate(d.plan.endDate)} · ${esc(d.plan.status)}</span></div>
       ${pbar("Sessions",u.sessions_count,l.maxSessions)}
       ${pbar("Devices",u.devices_count,l.maxDevices)}
-      ${pbar("Storage",u.storage_bytes,l.maxStorageGb*1073741824,fmtBytes)}
+      ${pbar("Storage (all time)",u.storage_bytes,l.maxStorageGb*1073741824,fmtBytes)}
       ${pbar("API Keys",d.keyCount,l.maxApiKeys)}
       ${pbar("Concurrent",u.concurrent,l.maxConcurrent)}
-      <p class="mut sm">Hard freeze at the limit: new SOS gets 402 session_limit_reached / 429 concurrent_limit; media gets 402 storage_limit_reached. Peak concurrent this month: ${u.concurrent_peak}.</p>`
+      <p class="mut sm">${c.overageEnabled?`Overage mode is ON: extra sessions ${fmtMoney(l.overageSessionPrice)} each, extra devices ${fmtMoney(l.overageDevicePrice)} each, extra storage ${fmtMoney(l.overageGbPrice)} per GB.`:`Hard freeze at the limit: new SOS gets 402 session_limit_reached / 429 concurrent_limit; media gets 402 storage_limit_reached.`} Peak concurrent this month: ${u.concurrent_peak}. Storage counts all saved media, not per month.</p>
+      <div class="row"><span class="mut sm">Warnings at 80% and 95% go to the client email (when SMTP is set) and the key webhooks.</span></div>`
       :`<p class="sm" style="color:#ff6b6b">No active subscription — this client is frozen (402 plan_expired_or_missing).</p>`}
+      ${d.notifications&&d.notifications.length?`<h4 style="margin:18px 0 6px">Recent reminders</h4><table class="tbl"><thead><tr><th>When</th><th>Metric</th><th>Level</th><th>Channel</th><th>Status</th></tr></thead><tbody>${d.notifications.map(n=>`<tr><td class="sm">${new Date(n.createdAt).toLocaleString()}</td><td>${esc(n.metric)}</td><td>${n.threshold}%</td><td>${esc(n.channel)}</td><td>${n.status==='sent'?'<span class="pill ok">Sent</span>':`<span class="pill bad">${esc(n.status)}</span><div class="mut sm">${esc(n.detail||'')}</div>`}</td></tr>`).join("")}</tbody></table>`:''}
+      ${u.overage_sessions||u.overage_devices||u.overage_storage_bytes||u.overage_amount>0?`<h4 style="margin:18px 0 6px">Overage this month</h4>
+      <div class="kv"><span class="k">Extra sessions</span><span class="v">${u.overage_sessions||0}</span></div>
+      <div class="kv"><span class="k">Extra devices</span><span class="v">${u.overage_devices||0}</span></div>
+      <div class="kv"><span class="k">Extra storage</span><span class="v">${fmtBytes(u.overage_storage_bytes||0)}</span></div>
+      <div class="kv"><span class="k">Overage charge</span><span class="v"><b>${fmtMoney(u.overage_amount||0)}</b></span></div>`:''}
     </div>`;
   } else {
     const keys=d.keys;
@@ -378,12 +430,39 @@ async function renderClient(el, id){
   }
   el.innerHTML=`<div class="page">${head}${body}</div>`;
 }
+window.createClientLogin=async(id)=>{ try{ await j(`/api/admin/clients/${id}/login`,{method:"POST",body:JSON.stringify({username:$("#clLoginUser").value,password:$("#clLoginPass").value})}); window.__rerender(); }catch(e){ $("#clLoginErr").textContent=e.message; } };
+window.runCleanup=async()=>{ if(!confirm("Delete all media older than each client's plan retention now?")) return; try{ const d=await j("/api/admin/maintenance/media-cleanup",{method:"POST"}); alert(`Cleanup done: ${d.result.deleted} file(s) deleted, ${fmtBytes(d.result.bytesFreed)} freed.`); window.__rerender(); }catch(e){ alert(e.message); } };
 async function renderPackages(el){
-  el.innerHTML=`<div class="page"><div class="ph"><h2>Packages</h2></div><div id="pkBody" class="mut">Loading…</div></div>`;
+  el.innerHTML=`<div class="page"><div class="ph"><h2>Packages</h2></div><div id="pkBody" class="mut">Loading…</div><div id="mcBody"></div></div>`;
   const {packages}=await j("/api/admin/packages");
-  $("#pkBody").innerHTML=`<table class="tbl"><thead><tr><th>Package</th><th>Price</th><th>Devices</th><th>Sessions / mo</th><th>Storage</th><th>API keys</th><th>Concurrent</th><th>Media retention</th><th>Status</th></tr></thead><tbody>
-    ${packages.map(p=>`<tr><td><b>${esc(p.name)}</b><div class="mut sm">${esc(p.slug)}</div></td><td>${fmtMoney(p.priceMonthly)}<span class="mut sm">/mo</span></td><td>${p.maxDevices}</td><td>${p.maxSessions}</td><td>${p.maxStorageGb} GB</td><td>${p.maxApiKeys}</td><td>${p.maxConcurrent}</td><td>${p.mediaRetentionDays} days</td><td>${p.isActive?'<span class="pill ok">Active</span>':'<span class="pill ended">Inactive</span>'}</td></tr>`).join("")}</tbody></table>
-    <p class="mut sm">Limits are enforced at the client level: every API key of the same client shares one pool.</p>`;
+  const pkgIcon=`<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8V21H3V8M1 3h22v5H1zM10 12h4"/></svg>`;
+  $("#pkBody").innerHTML=`<div class="pkg-grid">
+    ${packages.map(p=>`<div class="pkg-card">
+      <div class="pkg-top"><div class="pkg-name"><span class="pkg-ico">${pkgIcon}</span>${esc(p.name)}</div>${p.isActive?'<span class="pill ok">Active</span>':'<span class="pill ended">Inactive</span>'}</div>
+      <div class="pkg-price">${fmtMoney(p.priceMonthly)}<span>/mo</span></div>
+      <div class="mut sm">${esc(p.slug)} package</div>
+      <ul class="pkg-list">
+        <li>${p.maxDevices} devices</li>
+        <li>${p.maxSessions} SOS sessions / month</li>
+        <li>${p.maxStorageGb} GB storage (total saved media)</li>
+        <li>${p.maxApiKeys} API key${p.maxApiKeys===1?'':'s'}</li>
+        <li>${p.maxConcurrent} concurrent live SOS</li>
+        <li>${p.mediaRetentionDays}-day media retention</li>
+      </ul>
+      <div class="pkg-over">Overage: ${fmtMoney(p.overageSessionPrice)}/session · ${fmtMoney(p.overageDevicePrice)}/device · ${fmtMoney(p.overageGbPrice)}/GB</div>
+    </div>`).join("")}
+  </div>
+  <p class="mut sm" style="margin-top:12px">Limits are enforced at the client level: every API key of the same client shares one pool. Storage counts all saved media, not per month. Clients get usage warnings by email and key webhook at 80% and 95% of any limit.</p>`;
+  if(isSuper()){
+    try{
+      const m=await j("/api/admin/maintenance/media-cleanup"); const l=m.last;
+      $("#mcBody").innerHTML=`<div class="card" style="margin-top:16px"><h3>Media retention cleanup</h3>
+        <p class="sm mut">Runs nightly at ${String(m.cleanupHour).padStart(2,'0')}:00 server time. Deletes media files older than the client's plan retention (${packages.map(p=>p.mediaRetentionDays+'d').join(' / ')}).</p>
+        <div class="kv"><span class="k">Last run</span><span class="v">${l?`${new Date(l.at).toLocaleString()} · ${l.deleted} deleted · ${fmtBytes(l.bytesFreed)} freed`:'Not run yet'}</span></div>
+        <div class="kv"><span class="k">Email (SMTP)</span><span class="v">${m.smtpConfigured?'<span class="pill ok">Configured</span>':'<span class="pill ended">Not configured</span>'}${m.smtpIssue?` <span class="mut sm">${esc(m.smtpIssue)}</span>`:''}</span></div>
+        <div class="row"><button class="btn sm" onclick="runCleanup()">Run cleanup now</button></div></div>`;
+    }catch{}
+  }
 }
 
 window.ssosRenderPage = async(el)=>{
@@ -456,5 +535,16 @@ const css=document.createElement("style"); css.textContent=`
 .bar{height:8px;background:rgba(255,255,255,.06);border-radius:999px;overflow:hidden}
 .bar-fill{height:100%;border-radius:999px;background:#35c08a}.bar-fill.warn{background:#f5b84a}.bar-fill.bad{background:#ff6b6b}
 .modal select,.page select{width:100%;box-sizing:border-box;background:#0b0e15;border:1px solid rgba(255,255,255,.1);color:#e8ecf4;border-radius:9px;padding:9px 11px;font-size:13.5px}
+.tbl input.mini{width:118px;min-width:90px;box-sizing:border-box;background:#0b0e15;border:1px solid rgba(255,255,255,.1);color:#e8ecf4;border-radius:7px;padding:6px 8px;font-size:12px}
+.pkg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.pkg-card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:8px;transition:border-color .15s,transform .15s}
+.pkg-card:hover{border-color:rgba(255,77,94,.45);transform:translateY(-2px)}
+.pkg-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.pkg-name{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px}
+.pkg-ico{display:grid;place-items:center;width:32px;height:32px;border-radius:9px;background:rgba(255,77,94,.14);color:#ff6b78}
+.pkg-price{font-size:28px;font-weight:800;letter-spacing:-.5px}.pkg-price span{font-size:12px;font-weight:500;color:var(--mut);margin-left:3px}
+.pkg-list{list-style:none;margin:6px 0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:13px}
+.pkg-list li{padding-left:18px;position:relative}.pkg-list li:before{content:"";position:absolute;left:3px;top:6px;width:6px;height:6px;border-radius:50%;background:#35c08a}
+.pkg-over{font-size:11.5px;color:var(--mut);border-top:1px solid var(--line);padding-top:9px;margin-top:auto}
 `; document.head.appendChild(css);
 })();

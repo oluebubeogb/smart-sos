@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sign in — Smart SOS</title>
+<meta name="description" content="Sign in to your Smart SOS account to manage emergency alerts, keys, clients and usage." />
+<meta name="robots" content="noindex, follow" />
+<meta name="theme-color" content="#0b0e14" />
+<link rel="canonical" href="{{BASE}}/login" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="icon" href="/favicon.ico" sizes="any" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<style>
+  :root{--bg:#0b0e14;--panel:#121a2a;--panel2:#0f1626;--line:#1e293f;--txt:#eef2f9;--mut:#8898b5;--mut2:#5f6f8c;--accent:#ff4d5e;--accent-soft:rgba(255,77,94,.14);--grn:#35c08a}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;font-family:Inter,system-ui,Segoe UI,Roboto,sans-serif;color:var(--txt);-webkit-font-smoothing:antialiased;
+    background:radial-gradient(900px 600px at 75% -10%,rgba(255,77,94,.13) 0%,transparent 55%),radial-gradient(800px 500px at 10% 110%,#14213a 0%,transparent 60%),var(--bg);
+    display:flex;align-items:center;justify-content:center;padding:24px}
+  .auth{width:100%;max-width:420px}
+  .auth-card{background:linear-gradient(180deg,rgba(20,29,47,.96),rgba(13,19,32,.96));border:1px solid var(--line);border-radius:22px;padding:34px 30px 30px;box-shadow:0 40px 100px -40px rgba(0,0,0,.9)}
+  .brand{display:flex;align-items:center;gap:11px;text-decoration:none;color:var(--txt);margin-bottom:24px}
+  .brand img{width:36px;height:36px;border-radius:10px;background:#fff;padding:3px;object-fit:contain}
+  .brand b{font-size:17px;letter-spacing:-.3px}
+  h1{font-size:24px;letter-spacing:-.6px;margin:0 0 6px}
+  .sub{color:var(--mut);font-size:13.5px;margin:0 0 22px}
+  .field{position:relative;margin-bottom:14px}
+  .field .fi{position:absolute;left:13px;top:50%;transform:translateY(-50%);display:grid;place-items:center;color:var(--mut2);pointer-events:none}
+  .field input{width:100%;padding:13px 42px 13px 42px;border-radius:12px;border:1px solid var(--line);background:#0a0f1b;color:var(--txt);font-size:14px;outline:none;transition:border .15s,box-shadow .15s}
+  .field input::placeholder{color:var(--mut2)}
+  .field input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+  .eye{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:0;color:var(--mut2);cursor:pointer;padding:7px;display:grid;place-items:center;border-radius:8px}
+  .eye:hover{color:var(--txt);background:rgba(255,255,255,.05)}
+  .btn{width:100%;display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid transparent;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;cursor:pointer;background:linear-gradient(135deg,#ff4d5e,#d93a49);color:#fff;box-shadow:0 12px 28px -14px rgba(255,77,94,.85);transition:filter .15s}
+  .btn:hover{filter:brightness(1.07)}
+  .btn:disabled{opacity:.65;cursor:wait}
+  .err{color:#ff8790;font-size:12.5px;margin-top:12px;min-height:18px}
+  .alt{text-align:center;color:var(--mut);font-size:13px;margin-top:20px}
+  .alt a{color:#ff9aa2;text-decoration:none;font-weight:600}
+  .alt a:hover{text-decoration:underline}
+  .home{display:flex;justify-content:center;margin-top:18px;font-size:12.5px}
+  .home a{color:var(--mut);text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+  .home a:hover{color:var(--txt)}
+</style>
+</head>
+<body>
+<main class="auth">
+  <div class="auth-card">
+    <a class="brand" href="/"><img src="/icon.png" alt="Smart SOS" width="36" height="36" /><b>Smart SOS</b></a>
+    <h1>Welcome back</h1>
+    <p class="sub">Sign in to your Smart SOS account.</p>
+    <form id="loginForm" novalidate>
+      <div class="field">
+        <span class="fi"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span>
+        <input id="u" name="username" placeholder="Username or email" autocomplete="username" autofocus required aria-label="Username or email" />
+      </div>
+      <div class="field">
+        <span class="fi"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
+        <input id="p" name="password" type="password" placeholder="Password" autocomplete="current-password" required aria-label="Password" />
+        <button class="eye" type="button" id="eyeBtn" aria-label="Show password">
+          <svg id="eyeIcon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <button class="btn" type="submit" id="submitBtn">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
+        Sign in
+      </button>
+      <div class="err" id="err" role="alert"></div>
+    </form>
+    <p class="alt">New to Smart SOS? <a href="/signup">Create an account</a></p>
+    <div class="home"><a href="/"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg> Back to homepage</a></div>
+  </div>
+</main>
+<script>
+const $=(s)=>document.querySelector(s);
+$("#eyeBtn").addEventListener("click",()=>{
+  const p=$("#p"), show=p.type==="password";
+  p.type=show?"text":"password";
+  $("#eyeBtn").setAttribute("aria-label",show?"Hide password":"Show password");
+  $("#eyeIcon").innerHTML = show
+    ? '<path d="M17.9 17.9A10 10 0 0 1 12 19c-6.4 0-10-7-10-7a18 18 0 0 1 5.1-5.6M9.9 4.2A10 10 0 0 1 12 4c6.4 0 10 7 10 7a18 18 0 0 1-2.2 3.2M1 1l22 22"/>'
+    : '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>';
+});
+$("#loginForm").addEventListener("submit", async (e)=>{
+  e.preventDefault();
+  const err=$("#err"), btn=$("#submitBtn");
+  err.textContent=""; btn.disabled=true;
+  try{
+    const r=await fetch("/api/login",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({username:$("#u").value.trim(),password:$("#p").value})});
+    const d=await r.json().catch(()=>({}));
+    if(r.ok){ location.href="/app"; return; }
+    err.textContent=d.error==="bad credentials"?"The username/email or password is not correct.":(d.error||"Sign in failed. Try again.");
+  }catch{ err.textContent="Network error. Check your connection and try again."; }
+  btn.disabled=false;
+});
+</script>
+</body>
+</html>

@@ -27,7 +27,8 @@ export async function getClientLimits(clientId) {
   const r = await db.q(`SELECT s.id AS subscription_id, s.start_date::text AS start_date, s.end_date::text AS end_date,
       s.status AS subscription_status, s.notes AS subscription_notes,
       p.id AS package_id, p.name, p.slug, p.price_monthly, p.max_devices, p.max_sessions, p.max_storage_gb,
-      p.max_api_keys, p.max_concurrent, p.media_retention_days, p.features
+      p.max_api_keys, p.max_concurrent, p.media_retention_days, p.features,
+      p.overage_session_price, p.overage_device_price, p.overage_gb_price
     FROM client_subscriptions s
     JOIN packages p ON p.id = s.package_id
     WHERE s.client_id = $1
@@ -62,8 +63,18 @@ export async function getClientLimits(clientId) {
       maxApiKeys: row.max_api_keys,
       maxConcurrent: row.max_concurrent,
       retentionDays: row.media_retention_days,
+      overageSessionPrice: Number(row.overage_session_price || 0),
+      overageDevicePrice: Number(row.overage_device_price || 0),
+      overageGbPrice: Number(row.overage_gb_price || 0),
     },
   };
+}
+
+// Storage is all saved media currently on disk for this client, not per month.
+export async function getClientStorageBytes(clientId) {
+  const r = await db.q(`SELECT COALESCE(sum(m.bytes),0)::bigint AS bytes FROM media_files m
+    JOIN sessions s ON s.id=m.session_id JOIN partner_keys k ON k.id=s.key_id WHERE k.client_id=$1`, [clientId]);
+  return Number(r.rows[0]?.bytes || 0);
 }
 
 export async function getCurrentMonthUsage(clientId) {
@@ -75,25 +86,38 @@ export async function getCurrentMonthUsage(clientId) {
     period_end,
     sessions_count: row?.sessions_count ?? 0,
     devices_count: row?.devices_count ?? 0,
-    storage_bytes: Number(row?.storage_bytes ?? 0),
+    storage_bytes: await getClientStorageBytes(clientId),
     concurrent_peak: row?.concurrent_peak ?? 0,
+    overage_sessions: row?.overage_sessions ?? 0,
+    overage_devices: row?.overage_devices ?? 0,
+    overage_storage_bytes: Number(row?.overage_storage_bytes ?? 0),
+    overage_amount: Number(row?.overage_amount ?? 0),
   };
 }
 
-// Atomic monthly usage increment (+ daily chart row).
-export async function incrementUsage(clientId, { sessions = 0, storageBytes = 0, devices = 0, concurrentPeak = 0 } = {}) {
+// Atomic usage increment (+ daily chart row). Storage total is computed from media_files.
+export async function incrementUsage(clientId, {
+  sessions = 0, storageBytes = 0, devices = 0, concurrentPeak = 0,
+  overageSessions = 0, overageDevices = 0, overageStorageBytes = 0, overageAmount = 0,
+} = {}) {
   const { period_start, period_end } = periodFor();
   await db.q(`INSERT INTO client_usage
-      (client_id, period_start, period_end, sessions_count, devices_count, storage_bytes, concurrent_peak)
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
+      (client_id, period_start, period_end, sessions_count, devices_count, storage_bytes, concurrent_peak,
+       overage_sessions, overage_devices, overage_storage_bytes, overage_amount)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
     ON CONFLICT (client_id, period_start)
     DO UPDATE SET
       sessions_count = client_usage.sessions_count + EXCLUDED.sessions_count,
       storage_bytes  = client_usage.storage_bytes  + EXCLUDED.storage_bytes,
       devices_count  = GREATEST(client_usage.devices_count, EXCLUDED.devices_count),
       concurrent_peak = GREATEST(client_usage.concurrent_peak, EXCLUDED.concurrent_peak),
+      overage_sessions = client_usage.overage_sessions + EXCLUDED.overage_sessions,
+      overage_devices = client_usage.overage_devices + EXCLUDED.overage_devices,
+      overage_storage_bytes = client_usage.overage_storage_bytes + EXCLUDED.overage_storage_bytes,
+      overage_amount = client_usage.overage_amount + EXCLUDED.overage_amount,
       updated_at     = now()`,
-    [clientId, period_start, period_end, sessions, devices, storageBytes, concurrentPeak]);
+    [clientId, period_start, period_end, sessions, devices, storageBytes, concurrentPeak,
+     overageSessions, overageDevices, overageStorageBytes, overageAmount]);
   if (sessions || storageBytes) {
     await db.q(`INSERT INTO client_usage_daily (client_id, day, sessions, storage_bytes)
       VALUES ($1, CURRENT_DATE, $2, $3)
