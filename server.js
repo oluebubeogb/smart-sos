@@ -428,10 +428,10 @@ function readCookie(raw) {
 async function adminFromCookie(raw) {
   const c = readCookie(raw); if (!c) return null;
   if (c.u === ROOT_ID) return c.v === rootPwv() ? { id: ROOT_ID, username: ADMIN_USER, role: "super", email: null } : null;
-  const r = await db.q("SELECT id,username,email,pw_version,disabled FROM admins WHERE id=$1 AND deleted_at IS NULL", [c.u]).catch(() => ({ rows: [] }));
+  const r = await db.q("SELECT id,username,email,pw_version,disabled,role FROM admins WHERE id=$1 AND deleted_at IS NULL", [c.u]).catch(() => ({ rows: [] }));
   const a = r.rows[0];
   if (!a || a.disabled || String(a.pw_version) !== String(c.v)) return null;
-  return { id: a.id, username: a.username, email: a.email, role: "admin" };
+  return { id: a.id, username: a.username, email: a.email, role: a.role === "client" ? "client" : "admin" };
 }
 async function requireAdmin(req, res, next) {
   const a = await adminFromCookie(req.cookies?.sg_session);
@@ -483,7 +483,7 @@ app.post("/api/login", async (req, res) => {
   const a = r.rows[0];
   if (a && !a.disabled && checkPassword(password, a.pass_hash)) {
     res.cookie("sg_session", signCookie({ u: a.id, v: a.pw_version }), COOKIE_OPTS);
-    return res.json({ ok: true, role: "admin" });
+    return res.json({ ok: true, role: a.role === "client" ? "client" : "admin" });
   }
   res.status(401).json({ error: "bad credentials" });
 });
@@ -491,9 +491,9 @@ app.post("/api/logout", (req, res) => { res.clearCookie("sg_session"); res.json(
 app.get("/api/me", requireAdmin, (req, res) => res.json({ id: req.admin.id, user: req.admin.username, username: req.admin.username, email: req.admin.email, role: req.admin.role, host: req.protocol + "://" + req.get("host") }));
 
 // ---- admins (superadmin manages) ----
-const adminView = (a) => ({ id: a.id, username: a.username, email: a.email, disabled: a.disabled, createdAt: a.created_at, keyCount: Number(a.key_count || 0) });
+const adminView = (a) => ({ id: a.id, username: a.username, email: a.email, role: a.role || "admin", disabled: a.disabled, createdAt: a.created_at, keyCount: Number(a.key_count || 0) });
 app.get("/api/admins", requireAdmin, requireSuper, async (req, res) => {
-  const r = await db.q("SELECT a.*, (SELECT count(*) FROM partner_keys k WHERE k.owner_admin_id=a.id AND k.deleted_at IS NULL) key_count FROM admins a WHERE a.deleted_at IS NULL ORDER BY created_at");
+  const r = await db.q("SELECT a.*, (SELECT count(*) FROM partner_keys k WHERE k.owner_admin_id=a.id AND k.deleted_at IS NULL) key_count FROM admins a WHERE a.deleted_at IS NULL AND a.role='admin' ORDER BY created_at");
   res.json({ admins: r.rows.map(adminView) });
 });
 app.post("/api/admins", requireAdmin, requireSuper, async (req, res) => {
@@ -504,7 +504,7 @@ app.post("/api/admins", requireAdmin, requireSuper, async (req, res) => {
   if (password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" });
   if (username.toLowerCase() === ADMIN_USER.toLowerCase()) return res.status(409).json({ error: "Username taken" });
   try {
-    const r = await db.q("INSERT INTO admins(username,email,pass_hash) VALUES($1,$2,$3) RETURNING *", [username, email, hashPassword(password)]);
+    const r = await db.q("INSERT INTO admins(username,email,pass_hash,role) VALUES($1,$2,$3,'admin') RETURNING *", [username, email, hashPassword(password)]);
     res.status(201).json({ admin: adminView(r.rows[0]) });
   } catch (e) {
     if (e.code === "23505") return res.status(409).json({ error: /email/.test(e.detail || e.constraint) ? "Email already used" : "Username taken" });
@@ -604,6 +604,11 @@ app.post("/api/keys", requireAdmin, async (req, res) => {
     const cr = await db.q("SELECT * FROM clients WHERE created_by=$1 ORDER BY created_at LIMIT 1", [req.admin.id]);
     client = cr.rows[0] || null;
     if (!client) {
+      const kc = await db.q("SELECT client_id FROM partner_keys WHERE owner_admin_id=$1 AND client_id IS NOT NULL LIMIT 1", [req.admin.id]);
+      if (kc.rows[0]) client = (await db.q("SELECT * FROM clients WHERE id=$1", [kc.rows[0].client_id])).rows[0] || null;
+    }
+    if (!client) {
+      if (req.admin.role === "client") return res.status(403).json({ error: "client_not_linked", message: "This login is not linked to a client account. Ask the superadmin to link it." });
       const email = String(req.admin.email || (req.admin.username + "@client.local")).toLowerCase();
       try {
         const ins = await db.q("INSERT INTO clients(name,email,created_by,notes) VALUES($1,$2,$3,$4) RETURNING *", [orgName, email, req.admin.id, "Created with first API key"]);
@@ -821,7 +826,7 @@ async function autoStarterIfNeeded(clientId, notes) {
   if (!pk.rows[0]) return;
   const today = dateStr();
   await db.q(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, notes)
-    VALUES($1,$2,$3,$4,'active',$5)`, [clientId, pk.rows[0].id, today, addDaysStr(today, 30), notes || "Starter (auto-assigned)"]);
+    VALUES($1,$2,$3,$4,'active',$5)`, [clientId, pk.rows[0].id, today, addDaysStr(today, 7), notes || "Starter (auto-assigned, 7-day trial)"]);
 }
 
 app.get("/api/admin/packages", requireAdmin, async (req, res) => {
@@ -830,8 +835,9 @@ app.get("/api/admin/packages", requireAdmin, async (req, res) => {
 });
 app.get("/api/admin/clients", requireAdmin, async (req, res) => {
   const sup = isSuper(req.admin);
+  const clientRole = req.admin.role === "client";
   const rows = (await db.q(`SELECT ${CLIENT_SELECT} FROM clients c LEFT JOIN admins a ON a.id = c.created_by
-    ${sup ? "" : "WHERE c.created_by=$1 OR c.id IN (SELECT k.client_id FROM partner_keys k WHERE k.owner_admin_id=$1 AND k.client_id IS NOT NULL)"}
+    ${sup ? "" : clientRole ? "WHERE c.created_by=$1" : "WHERE c.created_by=$1 OR c.id IN (SELECT k.client_id FROM partner_keys k WHERE k.owner_admin_id=$1 AND k.client_id IS NOT NULL)"}
     ORDER BY c.created_at DESC`, sup ? [] : [req.admin.id])).rows;
   const clients = [];
   for (const c of rows) {
@@ -857,7 +863,7 @@ async function linkClientKeys(adminId, clientId) {
   }
   await reloadKeys();
 }
-app.post("/api/admin/clients", requireAdmin, async (req, res) => {
+app.post("/api/admin/clients", requireAdmin, requireSuper, async (req, res) => {
   const name = String(req.body?.name || "").trim().slice(0, 120);
   const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 160);
   const phone = req.body?.phone ? String(req.body.phone).trim().slice(0, 60) : null;
@@ -892,7 +898,7 @@ app.post("/api/admin/clients", requireAdmin, async (req, res) => {
     let loginCreated = false;
     if (!admin && username && password) {
       try {
-        admin = (await conn.query("INSERT INTO admins(username,email,pass_hash,created_by) VALUES($1,$2,$3,NULL) RETURNING *",
+        admin = (await conn.query("INSERT INTO admins(username,email,pass_hash,created_by,role) VALUES($1,$2,$3,NULL,'client') RETURNING *",
           [username, email, hashPassword(password)])).rows[0];
         loginCreated = true;
       } catch (e) {
@@ -901,6 +907,7 @@ app.post("/api/admin/clients", requireAdmin, async (req, res) => {
         throw e;
       }
     }
+    if (admin && !loginCreated) await conn.query("UPDATE admins SET role='client' WHERE id=$1", [admin.id]);
     const ins = await conn.query("INSERT INTO clients(name,email,phone,notes,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id",
       [name, email, phone, notes, admin ? admin.id : null]);
     await conn.query("COMMIT");
@@ -923,7 +930,7 @@ app.get("/api/admin/clients/:id", requireAdmin, async (req, res) => {
   res.json({ ...rep, subscriptions, keys: await Promise.all(kr.rows.map((k) => keyView(k, req.admin, names))),
     notifications: nr.rows.map((n) => ({ metric: n.metric, threshold: n.threshold, channel: n.channel, status: n.status, detail: n.detail, createdAt: n.created_at })) });
 });
-app.patch("/api/admin/clients/:id", requireAdmin, async (req, res) => {
+app.patch("/api/admin/clients/:id", requireAdmin, requireSuper, async (req, res) => {
   const c = await getClientRow(req.params.id);
   if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
   const b = req.body || {};
@@ -982,8 +989,9 @@ app.post("/api/admin/clients/:id/login", requireAdmin, requireSuper, async (req,
       if (existing?.deleted_at) return res.status(409).json({ error: "This email belongs to a deleted admin. Restore it from Trash first." });
       if (existing) {
         adminId = existing.id;
+        await db.q("UPDATE admins SET role='client' WHERE id=$1", [adminId]);
       } else {
-        const r = await db.q("INSERT INTO admins(username,email,pass_hash,created_by) VALUES($1,$2,$3,NULL) RETURNING id",
+        const r = await db.q("INSERT INTO admins(username,email,pass_hash,created_by,role) VALUES($1,$2,$3,NULL,'client') RETURNING id",
           [username, c.email, hashPassword(password)]);
         adminId = r.rows[0].id; created = true;
       }
@@ -1004,7 +1012,7 @@ app.post("/api/admin/clients/:id/login", requireAdmin, requireSuper, async (req,
     throw e;
   }
 });
-// Self-service signup: client account + linked admin login (Starter trial, 30 days).
+// Self-service signup: client account + linked client login (Starter trial, 7 days).
 app.post("/api/signup", async (req, res) => {
   const name = String(req.body?.name || "").trim().slice(0, 120);
   const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 160);
@@ -1022,26 +1030,26 @@ app.post("/api/signup", async (req, res) => {
     if (dupA) { await conn.query("ROLLBACK"); return res.status(409).json({ error: "Username or email already has a login. Sign in instead." }); }
     const dupC = (await conn.query("SELECT 1 FROM clients WHERE lower(email)=lower($1)", [email])).rowCount;
     if (dupC) { await conn.query("ROLLBACK"); return res.status(409).json({ error: "Email already has a client account. Sign in instead." }); }
-    const a = (await conn.query("INSERT INTO admins(username,email,pass_hash) VALUES($1,$2,$3) RETURNING *",
+    const a = (await conn.query("INSERT INTO admins(username,email,pass_hash,role) VALUES($1,$2,$3,'client') RETURNING *",
       [username, email, hashPassword(password)])).rows[0];
     const cl = (await conn.query("INSERT INTO clients(name,email,created_by,notes) VALUES($1,$2,$3,$4) RETURNING *",
       [name, email, a.id, "Self signup"])).rows[0];
     const pk = (await conn.query("SELECT id FROM packages WHERE slug='starter' AND is_active=true")).rows[0];
     if (pk) {
       await conn.query(`INSERT INTO client_subscriptions(client_id, package_id, start_date, end_date, status, notes)
-        VALUES($1,$2,CURRENT_DATE,(CURRENT_DATE + INTERVAL '30 days')::date,'active',$3)`,
-        [cl.id, pk.id, "Starter trial (30 days, self signup)"]);
+        VALUES($1,$2,CURRENT_DATE,(CURRENT_DATE + INTERVAL '7 days')::date,'active',$3)`,
+        [cl.id, pk.id, "Starter trial (7 days, self signup)"]);
     }
     await conn.query("COMMIT");
     res.cookie("sg_session", signCookie({ u: a.id, v: a.pw_version }), COOKIE_OPTS);
-    res.status(201).json({ ok: true, role: "admin" });
+    res.status(201).json({ ok: true, role: "client" });
   } catch (e) {
     await conn.query("ROLLBACK").catch(() => {});
     if (e.code === "23505") return res.status(409).json({ error: /email/.test((e.detail || "") + (e.constraint || "")) ? "Email already used" : "Username taken" });
     throw e;
   } finally { conn.release(); }
 });
-app.post("/api/admin/clients/:id/subscribe", requireAdmin, async (req, res) => {
+app.post("/api/admin/clients/:id/subscribe", requireAdmin, requireSuper, async (req, res) => {
   const c = await getClientRow(req.params.id);
   if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
   const packageId = String(req.body?.package_id || "");
@@ -1078,23 +1086,90 @@ app.post("/api/admin/maintenance/media-cleanup", requireAdmin, requireSuper, asy
   res.json({ result: await runMediaCleanup("manual") });
 });
 // Client's own read-only plan + usage view.
+async function clientIdForAdmin(a) {
+  const r = await db.q("SELECT id FROM clients WHERE created_by=$1 ORDER BY created_at LIMIT 1", [a.id]);
+  if (r.rows[0]) return r.rows[0].id;
+  const r2 = await db.q("SELECT client_id FROM partner_keys WHERE owner_admin_id=$1 AND client_id IS NOT NULL LIMIT 1", [a.id]);
+  return r2.rows[0]?.client_id || null;
+}
 app.get("/api/client/me/usage", requireAdmin, async (req, res) => {
   let cid = null;
   if (isSuper(req.admin)) {
     if (req.query.client_id && UUID_RE.test(String(req.query.client_id))) cid = String(req.query.client_id);
     else return res.status(404).json({ error: "no_client_linked", message: "Pick a client on the Clients page to view usage." });
   } else {
-    const r = await db.q("SELECT id FROM clients WHERE created_by=$1 ORDER BY created_at LIMIT 1", [req.admin.id]);
-    cid = r.rows[0]?.id || null;
-    if (!cid) {
-      const r2 = await db.q("SELECT client_id FROM partner_keys WHERE owner_admin_id=$1 AND client_id IS NOT NULL LIMIT 1", [req.admin.id]);
-      cid = r2.rows[0]?.client_id || null;
-    }
+    cid = await clientIdForAdmin(req.admin);
   }
   if (!cid) return res.status(404).json({ error: "no_client_linked", message: "No client account is linked to this login." });
   const c = await getClientRow(cid);
   if (!c || !clientVisible(req.admin, c)) return res.status(404).json({ error: "not found" });
   res.json(await clientUsageReport(c));
+});
+
+// Client package change requests (upgrade or downgrade). Clients request; superadmin approves or rejects.
+const PKG_REQ_SELECT = `SELECT r.id, r.client_id, r.request_type, r.note, r.status, r.review_note, r.created_at, r.reviewed_at,
+    p.id AS package_id, p.name AS package_name, p.slug AS package_slug, p.price_monthly,
+    cp.name AS current_package_name, c.name AS client_name, c.email AS client_email
+  FROM package_requests r JOIN packages p ON p.id=r.requested_package_id
+  LEFT JOIN packages cp ON cp.id=r.current_package_id JOIN clients c ON c.id=r.client_id`;
+const requestView = (r) => ({ id: r.id, clientId: r.client_id, clientName: r.client_name, clientEmail: r.client_email,
+  requestType: r.request_type, note: r.note || null, status: r.status, reviewNote: r.review_note || null,
+  packageId: r.package_id, packageName: r.package_name, packageSlug: r.package_slug, priceMonthly: Number(r.price_monthly),
+  currentPackageName: r.current_package_name || null, createdAt: r.created_at, reviewedAt: r.reviewed_at || null });
+async function listClientRequests(clientId) {
+  const r = await db.q(PKG_REQ_SELECT + " WHERE r.client_id=$1 ORDER BY r.created_at DESC LIMIT 50", [clientId]);
+  return r.rows.map(requestView);
+}
+app.get("/api/client/me/package-requests", requireAdmin, async (req, res) => {
+  const cid = isSuper(req.admin) ? (UUID_RE.test(String(req.query.client_id || "")) ? String(req.query.client_id) : null) : await clientIdForAdmin(req.admin);
+  if (!cid) return res.json({ requests: [] });
+  res.json({ requests: await listClientRequests(cid) });
+});
+app.post("/api/client/me/package-requests", requireAdmin, async (req, res) => {
+  if (req.admin.role !== "client") return res.status(403).json({ error: "client_only", message: "Only client logins can request a package change." });
+  const cid = await clientIdForAdmin(req.admin);
+  if (!cid) return res.status(404).json({ error: "no_client_linked", message: "No client account is linked to this login." });
+  const packageId = String(req.body?.package_id || "");
+  if (!UUID_RE.test(packageId)) return res.status(400).json({ error: "package_id required" });
+  const pk = (await db.q("SELECT * FROM packages WHERE id=$1 AND is_active=true", [packageId])).rows[0];
+  if (!pk) return res.status(400).json({ error: "Unknown package" });
+  const cur = await getClientLimits(cid);
+  const curPk = cur ? cur.plan.package : null;
+  if (curPk && curPk.id === pk.id) return res.status(400).json({ error: "same_package", message: "You are already on this package." });
+  const requestType = curPk && Number(pk.price_monthly) < Number(curPk.priceMonthly) ? "downgrade" : "upgrade";
+  const pending = await db.q("SELECT id FROM package_requests WHERE client_id=$1 AND status='pending' LIMIT 1", [cid]);
+  if (pending.rowCount) return res.status(409).json({ error: "request_pending", message: "You already have a pending package request. Wait for the superadmin to review it." });
+  const note = req.body?.note ? String(req.body.note).trim().slice(0, 500) : null;
+  await db.q(`INSERT INTO package_requests(client_id, requested_by, current_package_id, requested_package_id, request_type, note)
+    VALUES($1,$2,$3,$4,$5,$6)`, [cid, req.admin.id, curPk ? curPk.id : null, pk.id, requestType, note]);
+  res.status(201).json({ ok: true, requestType, requests: await listClientRequests(cid) });
+});
+app.get("/api/admin/package-requests", requireAdmin, requireSuper, async (req, res) => {
+  const r = await db.q(PKG_REQ_SELECT + " ORDER BY (r.status='pending') DESC, r.created_at DESC LIMIT 100");
+  res.json({ requests: r.rows.map(requestView) });
+});
+app.post("/api/admin/package-requests/:id/approve", requireAdmin, requireSuper, async (req, res) => {
+  const id = req.params.id;
+  if (!UUID_RE.test(id)) return res.status(404).json({ error: "not found" });
+  const r = (await db.q("SELECT * FROM package_requests WHERE id=$1", [id])).rows[0];
+  if (!r) return res.status(404).json({ error: "not found" });
+  if (r.status !== "pending") return res.status(409).json({ error: "request_closed", message: "This request is already " + r.status + "." });
+  const today = dateStr();
+  await assignSubscription({ clientId: r.client_id, packageId: r.requested_package_id, startDate: today, endDate: addDaysStr(today, 30),
+    notes: `Approved package ${r.request_type} request`, assignedBy: null });
+  const note = req.body?.note ? String(req.body.note).trim().slice(0, 500) : null;
+  await db.q("UPDATE package_requests SET status='approved', reviewed_at=now(), review_note=$2 WHERE id=$1", [id, note]);
+  res.json({ ok: true });
+});
+app.post("/api/admin/package-requests/:id/reject", requireAdmin, requireSuper, async (req, res) => {
+  const id = req.params.id;
+  if (!UUID_RE.test(id)) return res.status(404).json({ error: "not found" });
+  const r = (await db.q("SELECT * FROM package_requests WHERE id=$1", [id])).rows[0];
+  if (!r) return res.status(404).json({ error: "not found" });
+  if (r.status !== "pending") return res.status(409).json({ error: "request_closed", message: "This request is already " + r.status + "." });
+  const note = req.body?.note ? String(req.body.note).trim().slice(0, 500) : null;
+  await db.q("UPDATE package_requests SET status='rejected', reviewed_at=now(), review_note=$2 WHERE id=$1", [id, note]);
+  res.json({ ok: true });
 });
 
 // =====================================================================

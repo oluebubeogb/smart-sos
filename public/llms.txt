@@ -10,7 +10,7 @@ Smart SOS is for security companies, campuses, estates, lone workers, NGOs, emer
 - [Docs]({{BASE}}/docs): full HTML developer documentation (Partner API, webhooks, LiveKit, feed, billing, errors)
 - [Full docs for LLMs]({{BASE}}/llms-full.txt): complete markdown version of the documentation
 - [Sign in]({{BASE}}/login): sign in to the Smart SOS console
-- [Sign up]({{BASE}}/signup): create a client account with a 30-day Starter trial
+- [Sign up]({{BASE}}/signup): create a client account with a 7-day Starter trial
 
 ## Partner API
 

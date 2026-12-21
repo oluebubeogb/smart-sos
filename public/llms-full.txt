@@ -5,7 +5,7 @@
 Website: {{BASE}}/
 Docs: {{BASE}}/docs
 Sign in: {{BASE}}/login
-Sign up: {{BASE}}/signup (30-day Starter trial)
+Sign up: {{BASE}}/signup (7-day Starter trial)
 Partner API base URL: {{BASE}}/api/partner/v1
 
 ## Overview
@@ -162,4 +162,4 @@ Usage warnings: at 80% and 95% of any limit Smart SOS sends an email (when SMTP 
 - How do I start an SOS? `POST /sessions` with an API key and JSON body; response returns `sessionId`.
 - How do webhooks work? HTTPS POST with JSON and `X-SSOS-Signature` HMAC.
 - Is storage monthly? No, it is total saved media at any time.
-- How do I sign up? Use {{BASE}}/signup; new accounts get a 30-day Starter trial.
+- How do I sign up? Use {{BASE}}/signup; new accounts get a 7-day Starter trial.

@@ -15,6 +15,8 @@ window.ssosLoadMe = async()=>{
   const r=await fetch("/api/me",{credentials:"same-origin"}); if(!r.ok) throw new Error("unauth");
   SSOS.me = await r.json(); return SSOS.me; };
 const isSuper=()=>SSOS.me&&SSOS.me.role==="super";
+const isClient=()=>SSOS.me&&SSOS.me.role==="client";
+const roleLabel=()=>!SSOS.me?"":SSOS.me.role==="super"?"Superadmin":SSOS.me.role==="client"?"Client":"Admin";
 
 const ic=(d)=>`<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const ICONS={
@@ -42,7 +44,7 @@ window.ssosNav = ()=>`
     ${nvItem(SSOS.page==='sessions'&&window.__filter()==='live',"goSessions('live')","live","Live",'<span class="n" id="n-live"></span>')}
     ${nvItem(SSOS.page==='sessions'&&window.__filter()==='history',"goSessions('history')","history","History",'<span class="n" id="n-hist"></span>')}
     ${nvItem(SSOS.page==='keys',"goPage('keys')","keys","Partners &amp; Keys")}
-    ${nvItem(SSOS.page==='clients'||SSOS.page==='client',"goPage('clients')","clients","Clients")}
+    ${isSuper()?nvItem(SSOS.page==='clients'||SSOS.page==='client',"goPage('clients')","clients","Clients"):''}
     ${nvItem(SSOS.page==='packages',"goPage('packages')","packages","Packages")}
     ${nvItem(SSOS.page==='docs',"goPage('docs')","docs","Docs")}
     ${isSuper()?nvItem(SSOS.page==='admins',"goPage('admins')","admins","Admins"):''}
@@ -196,7 +198,7 @@ async function renderAccount(el){
   el.innerHTML=`<div class="page narrow"><h2>Account</h2>
     <div class="card"><div class="kv"><span class="k">Username</span><span class="v">${esc(me.username)}</span></div>
     <div class="kv"><span class="k">Email</span><span class="v">${esc(me.email||'—')}</span></div>
-    <div class="kv"><span class="k">Role</span><span class="v">${isSuper()?'Superadmin':'Admin'}</span></div></div>
+    <div class="kv"><span class="k">Role</span><span class="v">${roleLabel()}</span></div></div>
     ${usageCard}
     ${isSuper()?'':`<div class="card"><h3>Change password</h3><label>Current password</label><input id="cP" type="password" autocomplete="current-password"><label>New password (min 8)</label><input id="nP" type="password" autocomplete="new-password"><label>Confirm new password</label><input id="nP2" type="password" autocomplete="new-password"><div class="err" id="cErr"></div><button class="btn primary" onclick="changePw()">Update password</button></div>`}
   </div>`;
@@ -432,27 +434,78 @@ async function renderClient(el, id){
 }
 window.createClientLogin=async(id)=>{ try{ await j(`/api/admin/clients/${id}/login`,{method:"POST",body:JSON.stringify({username:$("#clLoginUser").value,password:$("#clLoginPass").value})}); window.__rerender(); }catch(e){ $("#clLoginErr").textContent=e.message; } };
 window.runCleanup=async()=>{ if(!confirm("Delete all media older than each client's plan retention now?")) return; try{ const d=await j("/api/admin/maintenance/media-cleanup",{method:"POST"}); alert(`Cleanup done: ${d.result.deleted} file(s) deleted, ${fmtBytes(d.result.bytesFreed)} freed.`); window.__rerender(); }catch(e){ alert(e.message); } };
+const PKG_TAGLINES={starter:"For small teams and single sites",growth:"For growing security operations",pro:"For large networks and high volume"};
+const pkgCheck=`<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
+const pkgStatusChip=(st)=>st==='pending'?'<span class="pill live">Pending</span>':st==='approved'?'<span class="pill ok">Approved</span>':st==='rejected'?'<span class="pill bad">Rejected</span>':`<span class="pill ended">${esc(st||'—')}</span>`;
 async function renderPackages(el){
   el.innerHTML=`<div class="page"><div class="ph"><h2>Packages</h2></div><div id="pkBody" class="mut">Loading…</div><div id="mcBody"></div></div>`;
-  const {packages}=await j("/api/admin/packages");
-  const pkgIcon=`<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8V21H3V8M1 3h22v5H1zM10 12h4"/></svg>`;
-  $("#pkBody").innerHTML=`<div class="pkg-grid">
-    ${packages.map(p=>`<div class="pkg-card">
-      <div class="pkg-top"><div class="pkg-name"><span class="pkg-ico">${pkgIcon}</span>${esc(p.name)}</div>${p.isActive?'<span class="pill ok">Active</span>':'<span class="pill ended">Inactive</span>'}</div>
-      <div class="pkg-price">${fmtMoney(p.priceMonthly)}<span>/mo</span></div>
-      <div class="mut sm">${esc(p.slug)} package</div>
-      <ul class="pkg-list">
-        <li>${p.maxDevices} devices</li>
-        <li>${p.maxSessions} SOS sessions / month</li>
-        <li>${p.maxStorageGb} GB storage (total saved media)</li>
-        <li>${p.maxApiKeys} API key${p.maxApiKeys===1?'':'s'}</li>
-        <li>${p.maxConcurrent} concurrent live SOS</li>
-        <li>${p.mediaRetentionDays}-day media retention</li>
-      </ul>
-      <div class="pkg-over">Overage: ${fmtMoney(p.overageSessionPrice)}/session · ${fmtMoney(p.overageDevicePrice)}/device · ${fmtMoney(p.overageGbPrice)}/GB</div>
-    </div>`).join("")}
-  </div>
-  <p class="mut sm" style="margin-top:12px">Limits are enforced at the client level: every API key of the same client shares one pool. Storage counts all saved media, not per month. Clients get usage warnings by email and key webhook at 80% and 95% of any limit.</p>`;
+  const [pkgRes, usageRes, reqRes] = await Promise.all([
+    j("/api/admin/packages"),
+    isClient()?j("/api/client/me/usage").catch(()=>null):Promise.resolve(null),
+    isClient()?j("/api/client/me/package-requests").catch(()=>({requests:[]}))
+      :isSuper()?j("/api/admin/package-requests").catch(()=>({requests:[]})):Promise.resolve({requests:[]}),
+  ]);
+  const packages=pkgRes.packages;
+  const usage=isClient()?usageRes:null;
+  const requests=reqRes.requests||[];
+  const currentSlug=usage&&usage.plan?usage.plan.package.slug:null;
+  const currentPrice=usage&&usage.plan?usage.plan.package.priceMonthly:0;
+  const pending=requests.find(r=>r.status==='pending');
+  const cards=packages.map(p=>{
+    const feats=[
+      `${p.maxDevices} devices`,
+      `${p.maxSessions} SOS sessions / month`,
+      `${p.maxStorageGb} GB storage (total saved media)`,
+      `${p.maxApiKeys} API key${p.maxApiKeys===1?'':'s'}`,
+      `${p.maxConcurrent} concurrent live SOS`,
+      `${p.mediaRetentionDays}-day media retention`,
+    ];
+    const featured=p.slug==='growth';
+    let action="";
+    if(isClient()){
+      if(currentSlug===p.slug) action=`<button class="btn" disabled>Current plan</button>`;
+      else if(pending) action=`<button class="btn" disabled>Request pending</button>`;
+      else{
+        const type=(usage&&usage.plan&&p.priceMonthly<currentPrice)?"downgrade":"upgrade";
+        action=`<button class="btn${featured?' primary':''}" onclick="requestPkg('${p.id}','${esc(p.name)}','${type}')">Request ${type}</button>`;
+      }
+    }else if(isSuper()){
+      action=`<button class="btn${featured?' primary':''}" onclick="goPage('clients')">Assign to a client</button>`;
+    }else{
+      action=`<button class="btn" disabled>Managed by superadmin</button>`;
+    }
+    return `<article class="pkg-card${featured?' featured':''}">
+      <div class="pkg-top"><h3>${esc(p.name)}</h3>${featured?'<span class="pkg-badge">Most popular</span>':''}</div>
+      <p class="pkg-tag">${esc(PKG_TAGLINES[p.slug]||'Smart SOS protection')}</p>
+      <div class="pkg-price">${fmtMoney(p.priceMonthly)}<span>/month</span></div>
+      <ul class="pkg-feats">${feats.map(f=>`<li>${pkgCheck}${esc(f)}</li>`).join("")}</ul>
+      ${action}
+      <p class="pkg-extra">Overage option: ${fmtMoney(p.overageSessionPrice)}/extra session · ${fmtMoney(p.overageDevicePrice)}/extra device · ${fmtMoney(p.overageGbPrice)}/extra GB</p>
+    </article>`;
+  }).join("");
+  const usageCard=isClient()?`<div class="card" style="margin-top:18px"><h3>Your plan &amp; usage</h3>${usage&&usage.plan&&usage.limits?`
+    <div class="kv"><span class="k">Plan</span><span class="v">${esc(usage.plan.package.name)} · ${fmtMoney(usage.plan.package.priceMonthly)}/mo</span></div>
+    <div class="kv"><span class="k">Subscription</span><span class="v">${fmtDate(usage.plan.startDate)} – ${fmtDate(usage.plan.endDate)}</span></div>
+    ${pbar("Sessions",usage.usage.sessions_count,usage.limits.maxSessions)}
+    ${pbar("Devices",usage.usage.devices_count,usage.limits.maxDevices)}
+    ${pbar("Storage (all time)",usage.usage.storage_bytes,usage.limits.maxStorageGb*1073741824,fmtBytes)}
+    ${pbar("API Keys",usage.keyCount,usage.limits.maxApiKeys)}
+    ${pbar("Concurrent",usage.usage.concurrent,usage.limits.maxConcurrent)}
+    <p class="mut sm">Storage counts all saved media, not per month. To change your plan, use Request upgrade or Request downgrade on a package above. The superadmin reviews each request.</p>`
+    :`<p class="sm" style="color:#ff6b6b">No active plan. Request a package above and the superadmin will review it.</p>`}</div>`:"";
+  const clientReqCard=isClient()&&requests.length?`<div class="card" style="margin-top:14px"><h3>Your package requests</h3>
+    <table class="tbl"><thead><tr><th>Requested</th><th>Type</th><th>Status</th><th>Sent</th><th>Review note</th></tr></thead><tbody>
+    ${requests.map(r=>`<tr><td><b>${esc(r.packageName)}</b>${r.currentPackageName?`<div class="mut sm">from ${esc(r.currentPackageName)}</div>`:''}</td><td>${esc(r.requestType)}</td><td>${pkgStatusChip(r.status)}</td><td class="sm">${new Date(r.createdAt).toLocaleDateString()}</td><td class="sm mut">${esc(r.reviewNote||'—')}</td></tr>`).join("")}</tbody></table></div>`:"";
+  const superReqCard=isSuper()&&requests.length?`<div class="card" style="margin-top:18px"><h3>Package change requests</h3>
+    <table class="tbl"><thead><tr><th>Client</th><th>Change</th><th>Note</th><th>Status</th><th>Sent</th><th></th></tr></thead><tbody>
+    ${requests.map(r=>`<tr><td><b>${esc(r.clientName)}</b><div class="mut sm">${esc(r.clientEmail)}</div></td>
+      <td>${r.currentPackageName?`${esc(r.currentPackageName)} → `:''}<b>${esc(r.packageName)}</b><div class="mut sm">${esc(r.requestType)}</div></td>
+      <td class="sm">${esc(r.note||'—')}</td><td>${pkgStatusChip(r.status)}${r.reviewNote?`<div class="mut sm">${esc(r.reviewNote)}</div>`:''}</td>
+      <td class="sm">${new Date(r.createdAt).toLocaleDateString()}</td>
+      <td class="acts">${r.status==='pending'?`<button class="btn sm primary" onclick="approvePkgReq('${r.id}')">Approve</button><button class="btn sm danger" onclick="rejectPkgReq('${r.id}')">Reject</button>`:''}</td></tr>`).join("")}</tbody></table></div>`:"";
+  $("#pkBody").innerHTML=`<div class="pkg-grid">${cards}</div>
+  <p class="mut sm" style="margin-top:14px">Every package is attached to a client account. All API keys under a client share one quota pool. Storage counts all saved media, not per month. Warnings go out by email and key webhook at 80% and 95% of every limit.</p>
+  ${usageCard}${clientReqCard}${superReqCard}`;
   if(isSuper()){
     try{
       const m=await j("/api/admin/maintenance/media-cleanup"); const l=m.last;
@@ -464,9 +517,17 @@ async function renderPackages(el){
     }catch{}
   }
 }
+window.requestPkg=(id,name,type)=>modal(`<h3>Request ${esc(type)} — ${esc(name)}</h3>
+  <p class="mut sm">The superadmin will review your request. Your plan does not change until it is approved.</p>
+  <label>Note <span class="mut">(optional)</span></label><textarea id="prNote" rows="3" placeholder="Tell the superadmin why you need this change"></textarea>
+  <div class="err" id="prErr"></div><button class="btn primary" onclick="sendPkgRequest('${id}')">Send request</button>`);
+window.sendPkgRequest=async(id)=>{ try{ await j("/api/client/me/package-requests",{method:"POST",body:JSON.stringify({package_id:id,note:$("#prNote").value})}); closeModal(); window.__rerender(); }catch(e){ $("#prErr").textContent=e.message; } };
+window.approvePkgReq=async(id)=>{ if(!confirm("Approve this package change? The client gets the new package for 30 days from today.")) return; try{ await j(`/api/admin/package-requests/${id}/approve`,{method:"POST"}); window.__rerender(); }catch(e){ alert(e.message); } };
+window.rejectPkgReq=async(id)=>{ const note=prompt("Reason for rejecting (optional):"); if(note===null) return; try{ await j(`/api/admin/package-requests/${id}/reject`,{method:"POST",body:JSON.stringify({note})}); window.__rerender(); }catch(e){ alert(e.message); } };
 
 window.ssosRenderPage = async(el)=>{
   try{
+    if((SSOS.page==="clients"||SSOS.page==="client")&&!isSuper()){ el.innerHTML=`<div class="page"><div class="err">Only the superadmin can manage clients and packages.</div></div>`; return; }
     if(SSOS.page==="keys") await renderKeys(el);
     else if(SSOS.page==="clients") await renderClients(el);
     else if(SSOS.page==="client") await renderClient(el, SSOS.clientId);
@@ -536,15 +597,22 @@ const css=document.createElement("style"); css.textContent=`
 .bar-fill{height:100%;border-radius:999px;background:#35c08a}.bar-fill.warn{background:#f5b84a}.bar-fill.bad{background:#ff6b6b}
 .modal select,.page select{width:100%;box-sizing:border-box;background:#0b0e15;border:1px solid rgba(255,255,255,.1);color:#e8ecf4;border-radius:9px;padding:9px 11px;font-size:13.5px}
 .tbl input.mini{width:118px;min-width:90px;box-sizing:border-box;background:#0b0e15;border:1px solid rgba(255,255,255,.1);color:#e8ecf4;border-radius:7px;padding:6px 8px;font-size:12px}
-.pkg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
-.pkg-card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:8px;transition:border-color .15s,transform .15s}
-.pkg-card:hover{border-color:rgba(255,77,94,.45);transform:translateY(-2px)}
+.pkg-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;align-items:stretch}
+@media(max-width:1000px){.pkg-grid{grid-template-columns:1fr}}
+.pkg-card{background:linear-gradient(180deg,var(--panel,#121a2a),var(--panel2,#0f1626));border:1px solid var(--line,#1e293f);border-radius:18px;padding:22px;display:flex;flex-direction:column;gap:10px;position:relative}
+.pkg-card.featured{border-color:rgba(255,77,94,.55);box-shadow:0 24px 60px -34px rgba(255,77,94,.65)}
 .pkg-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.pkg-name{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px}
-.pkg-ico{display:grid;place-items:center;width:32px;height:32px;border-radius:9px;background:rgba(255,77,94,.14);color:#ff6b78}
-.pkg-price{font-size:28px;font-weight:800;letter-spacing:-.5px}.pkg-price span{font-size:12px;font-weight:500;color:var(--mut);margin-left:3px}
-.pkg-list{list-style:none;margin:6px 0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:13px}
-.pkg-list li{padding-left:18px;position:relative}.pkg-list li:before{content:"";position:absolute;left:3px;top:6px;width:6px;height:6px;border-radius:50%;background:#35c08a}
-.pkg-over{font-size:11.5px;color:var(--mut);border-top:1px solid var(--line);padding-top:9px;margin-top:auto}
+.pkg-top h3{margin:0;font-size:18px;color:var(--txt,#eef2f9)}
+.pkg-badge{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;background:#ff4d5e;color:#fff;border-radius:999px;padding:4px 9px}
+.pkg-tag{margin:0;color:var(--mut,#8898b5);font-size:13px}
+.pkg-price{font-size:34px;font-weight:800;letter-spacing:-1px;line-height:1;color:var(--txt,#eef2f9)}
+.pkg-price span{font-size:12.5px;font-weight:500;color:var(--mut,#8898b5);margin-left:4px;letter-spacing:0}
+.pkg-feats{list-style:none;margin:6px 0 12px;padding:0;display:flex;flex-direction:column;gap:8px;font-size:13.5px;color:var(--txt,#eef2f9)}
+.pkg-feats li{display:flex;gap:8px;align-items:flex-start}
+.pkg-feats svg{flex:0 0 16px;margin-top:3px;color:var(--grn,#35c08a)}
+.pkg-card .btn{width:100%!important;margin-top:0}
+.pkg-card .btn[disabled]{opacity:.65;cursor:default}
+.pkg-extra{font-size:11.5px;color:var(--mut2,#5f6f8c);margin:0}
+.modal textarea,.page textarea{width:100%;box-sizing:border-box;background:#0b0e15;border:1px solid rgba(255,255,255,.1);color:#e8ecf4;border-radius:9px;padding:9px 11px;font-size:13.5px;font-family:inherit;resize:vertical}
 `; document.head.appendChild(css);
 })();

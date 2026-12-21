@@ -230,6 +230,15 @@ export async function reconcileBilling() {
     WHERE lower(a.email) = lower(c.email) AND a.deleted_at IS NULL
       AND (c.created_by IS NULL OR NOT EXISTS (SELECT 1 FROM admins x WHERE x.id = c.created_by AND x.deleted_at IS NULL))`);
 
+  // Linked client logins keep the client role; staff admin accounts stay admin.
+  await q(`UPDATE admins a SET role = 'client'
+    WHERE a.role <> 'client'
+      AND EXISTS (SELECT 1 FROM clients c WHERE c.created_by = a.id
+        AND COALESCE(c.notes, '') <> 'Migrated from existing admin account'
+        AND COALESCE(c.notes, '') NOT LIKE 'Created with first API key%'
+        AND COALESCE(c.notes, '') NOT LIKE 'Auto-created from partner key%'
+        AND COALESCE(c.notes, '') NOT LIKE 'Migrated from existing partner key%')`);
+
   const orphans = (await q("SELECT id, partner, org_name, deleted_at FROM partner_keys WHERE client_id IS NULL ORDER BY created_at")).rows;
   const clientByGroup = new Map();
   for (const k of orphans) {

@@ -53,7 +53,7 @@
     {"@type":"Question","name":"How is storage counted?","acceptedAnswer":{"@type":"Answer","text":"Storage is counted as the total saved media for the client at any time, not per month. It includes all saved audio and video clips that are still inside the plan's media retention window."}},
     {"@type":"Question","name":"What happens when a plan reaches a limit?","acceptedAnswer":{"@type":"Answer","text":"By default Smart SOS hard-freezes the client at its limits: new SOS requests get HTTP 402 or 429 and media uploads get HTTP 402. When overage mode is enabled by an administrator, the client can go past its limits and is charged a per-session, per-device and per-GB fee."}},
     {"@type":"Question","name":"Does Smart SOS send usage warnings?","acceptedAnswer":{"@type":"Answer","text":"Yes. Smart SOS sends email and webhook usage warnings at 80% and 95% of any package limit. Warnings are deduplicated per client and month and are listed in the admin console."}},
-    {"@type":"Question","name":"How do I sign up for Smart SOS?","acceptedAnswer":{"@type":"Answer","text":"Create an account on the Smart SOS sign up page with your organisation name, email, username and password. New accounts start with a 30-day Starter trial."}}
+    {"@type":"Question","name":"How do I sign up for Smart SOS?","acceptedAnswer":{"@type":"Answer","text":"Create an account on the Smart SOS sign up page with your organisation name, email, username and password. New accounts start with a 7-day Starter trial."}}
   ]
 }
 </script>
@@ -79,7 +79,6 @@
   .btn.ghost{background:transparent}
   .btn.sm{padding:8px 12px;font-size:12.5px}
   .hero{padding:76px 0 54px;display:grid;grid-template-columns:1.1fr .9fr;gap:44px;align-items:center}
-  .eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:11.5px;letter-spacing:.14em;text-transform:uppercase;color:#ff8790;font-weight:700;background:var(--accent-soft);border:1px solid rgba(255,77,94,.25);padding:6px 11px;border-radius:999px}
   h1{font-size:clamp(32px,4.6vw,50px);line-height:1.08;letter-spacing:-1.6px;margin:18px 0 16px;font-weight:800}
   h1 em{font-style:normal;color:#ff6b78}
   .lead{font-size:17px;color:#b6c2d8;max-width:560px;margin:0 0 26px}
@@ -171,7 +170,6 @@
   <div class="wrap">
     <section class="hero" style="border-top:0;padding-top:64px">
       <div>
-        <span class="eyebrow"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="6"/></svg> Personal safety &amp; emergency response</span>
         <h1>Every second counts. <em>Smart SOS</em> turns any device into a live emergency beacon.</h1>
         <p class="lead">When someone triggers an SOS, Smart SOS shows responders exactly where they are, streams live audio and video, saves evidence clips, and notifies your team instantly through the partner API and webhooks.</p>
         <div class="cta">
@@ -179,7 +177,7 @@
           <a class="btn" href="/docs">Read the integration docs</a>
         </div>
         <ul class="trust">
-          <li><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg> 30-day Starter trial</li>
+          <li><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg> 7-day Starter trial</li>
           <li><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg> Partner API + webhooks</li>
           <li><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg> Live dashboard on any screen</li>
         </ul>
@@ -274,7 +272,7 @@
       <div class="pkg-grid">
 {{PACKAGES}}
       </div>
-      <p style="color:var(--mut);font-size:12.5px;margin-top:16px">New signups start with a 30-day Starter trial. Administrators can enable overage mode per client, and Smart SOS warns you by email and webhook at 80% and 95% of every limit.</p>
+      <p style="color:var(--mut);font-size:12.5px;margin-top:16px">New signups start with a 7-day Starter trial. Administrators can enable overage mode per client, and Smart SOS warns you by email and webhook at 80% and 95% of every limit.</p>
     </div>
   </section>
 
@@ -327,7 +325,7 @@
       </details>
       <details class="faq">
         <summary>How do I sign up for Smart SOS?</summary>
-        <p>Use the <a href="/signup">sign up page</a>. Enter your organisation name, email, username and password. You get a 30-day Starter trial and can sign in at any time from the <a href="/login">sign in page</a>.</p>
+        <p>Use the <a href="/signup">sign up page</a>. Enter your organisation name, email, username and password. You get a 7-day Starter trial and can sign in at any time from the <a href="/login">sign in page</a>.</p>
       </details>
     </div>
   </section>
@@ -336,7 +334,7 @@
     <div class="band">
       <div>
         <h2>Ready to protect your people?</h2>
-        <p>Start with a free 30-day trial. Upgrade when your team grows.</p>
+        <p>Start with a free 7-day trial. Upgrade when your team grows.</p>
       </div>
       <div class="cta" style="margin:0">
         <a class="btn primary" href="/signup">Sign up free</a>
