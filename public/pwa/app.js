@@ -566,15 +566,23 @@ function pickMime(){
 }
 
 async function uploadBlob(blob){
-  if(!blob || !blob.size || !sessionId) return;
-  try{
-    const r = await fetch("/api/session/"+sessionId+"/audio", {
-      method:"POST",
-      headers:{"Content-Type": blob.type || "audio/webm"},
-      body: blob,
-    });
-    if(!r.ok) console.warn("audio upload failed", r.status);
-  }catch(e){ console.warn("audio upload error", e); }
+  const sid = sessionId;
+  if(!blob || !blob.size || !sid) return;
+  // Same key on every retry so a resend after a lost response does not create a duplicate chunk.
+  const idem = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now())+"-"+Math.random();
+  for(let attempt=0; attempt<3; attempt++){
+    try{
+      const r = await fetch("/api/session/"+sid+"/audio", {
+        method:"POST",
+        headers:{"Content-Type": blob.type || "audio/webm", "Idempotency-Key": idem},
+        body: blob,
+      });
+      if(r.ok) return;
+      console.warn("audio upload failed", r.status);
+      if(r.status < 500 && r.status !== 408 && r.status !== 429) return;
+    }catch(e){ console.warn("audio upload error", e); }
+    await new Promise(r=>setTimeout(r, 1500*(attempt+1)));
+  }
 }
 
 // Restart MediaRecorder every ~60s so each upload is a complete, playable file
@@ -629,6 +637,7 @@ async function uploadVideoBlob(blob, cam){
   const sid = sessionId;
   if(!blob || !blob.size || !sid) return;
   const type = String(blob.type || "video/webm").split(";")[0] || "video/webm";
+  const idem = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now())+"-"+Math.random();
   for(let attempt=0; attempt<3; attempt++){
   try{
     const r = await fetch("/api/session/"+sid+"/video?cam="+encodeURIComponent(cam||"cam"), {
@@ -636,6 +645,7 @@ async function uploadVideoBlob(blob, cam){
       headers:{
         "Content-Type": type,
         "X-Sos-Cam": cam || "cam",
+        "Idempotency-Key": idem,
       },
       body: blob,
     });

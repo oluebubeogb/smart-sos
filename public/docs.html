@@ -232,7 +232,19 @@
       <p>Ends the session, removes live participants, retires the LiveKit room, and fires the <code>session.ended</code> webhook.</p>
 
       <h2 id="media">Audio &amp; video uploads</h2>
-      <p>Upload self-contained clips of about 60 seconds. Media is stored on the server and counts toward the client's total storage.</p>
+      <p>Upload self-contained clips of about 60 seconds. Media is stored on the server and counts toward the client's total storage. LiveKit alone does not create saved clips: your app must upload complete clips to these endpoints, or the session archive stays empty.</p>
+      <h3>How to make a valid clip</h3>
+      <p>Start a recorder, stop it after about 60 seconds, upload the blob, then start a new recorder. Do not use <code>MediaRecorder.start(timeslice)</code>: the later pieces have no WebM/MP4 header and are rejected with <code>415 unsupported_media</code>.</p>
+<pre><code>// video + sound (audio only: use "audio/webm;codecs=opus" or "audio/mp4" on Safari)
+function startClip(stream, upload) {
+  const rec = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8,opus", videoBitsPerSecond: 250000 });
+  const parts = [];
+  rec.ondataavailable = (e) =&gt; { if (e.data.size) parts.push(e.data); };
+  rec.onstop = () =&gt; upload(new Blob(parts, { type: rec.mimeType.split(";")[0] }));
+  rec.start();
+  return () =&gt; { if (rec.state !== "inactive") rec.stop(); };
+}
+// every ~60 s: const stop = startClip(stream, uploadClip); setTimeout(stop, 60000);</code></pre>
       <table>
         <thead><tr><th>Clip</th><th>Endpoint</th><th>Formats</th><th>Max size</th></tr></thead>
         <tbody>
@@ -247,8 +259,26 @@
 curl -X POST "{{BASE}}/api/partner/v1/sessions/a1b2c3d4/video?cam=front" \
   -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: video/webm" \
   --data-binary @clip.webm</code></pre>
-      <p>Video <code>cam</code> is <code>rear</code> or <code>front</code>. LiveKit alone does not create saved clips: your app must upload complete clips to these endpoints, or the session archive stays empty.</p>
-      <p><strong>After the session ends:</strong> the same session accepts audio and video for the post-end upload window (default 15 minutes, <code>POST_END_UPLOAD_WINDOW_MS</code>). Later uploads return <code>409 upload_window_closed</code>. The session view shows <code>mediaUploadOpen</code> and <code>mediaUploadUntil</code>.</p>
+      <ul>
+        <li><b>Body:</b> post the raw clip body with <code>Content-Type: audio/webm</code>, <code>audio/mp4</code>, <code>video/webm</code> or <code>video/mp4</code>. Any content type is read and the real container is detected from the bytes. Multipart forms also work with any single file field.</li>
+        <li><b>Size:</b> audio max 25 MB per clip, video max 40 MB per clip. Larger bodies return <code>413 payload_too_large</code>.</li>
+        <li><b>Validation:</b> each upload must be a complete WebM/MP4 clip with the right stream (audio for <code>/audio</code>, video for <code>/video</code>). Bad bytes return <code>415 unsupported_media</code> or <code>415 invalid_media</code>.</li>
+        <li><b>Cam:</b> <code>cam</code> is <code>rear</code>, <code>front</code> or any short label. Send it as <code>?cam=</code>, <code>X-Sos-Cam</code> or the form field <code>cam</code>.</li>
+        <li><b>Order:</b> chunks are numbered per session (and per camera for video) in upload order. To control the order, send <code>?seq=0</code>, <code>?seq=1</code>, … (or <code>X-Chunk-Index</code>). The response returns the saved <code>seq</code>. The same <code>seq</code> with the same bytes is a retry; different bytes return <code>409 chunk_conflict</code>.</li>
+        <li><b>Retries:</b> send <code>Idempotency-Key</code> on every upload. A retry with the same key returns the first result (<code>idempotent:true</code>) and does not create a duplicate chunk.</li>
+      </ul>
+      <h3 id="browser-uploads">Browser uploads (CORS + upload token)</h3>
+      <p>Browsers can upload clips directly to Smart SOS. Do not put the secret API key in browser code. <code>POST /sessions</code> returns a short-lived <code>uploadToken</code> (default 30 minutes, <code>UPLOAD_TOKEN_TTL_SECONDS</code>) that only works for that session's media routes. Renew it with <code>POST /sessions/:id/upload-token</code> (API key).</p>
+<pre><code>// browser: Origin must be in the key's Allowed origins
+await fetch("{{BASE}}/api/partner/v1/sessions/" + id + "/audio", {
+  method: "POST",
+  headers: { "Content-Type": "audio/webm", "X-Session-Token": uploadToken, "Idempotency-Key": crypto.randomUUID() },
+  body: blob,
+});</code></pre>
+      <p>CORS is enabled for all <code>/api/partner/v1</code> routes. A browser request (with an <code>Origin</code> header) is allowed only when its origin is in the key's <strong>Allowed origins</strong>; otherwise it gets <code>403 origin_not_allowed</code>.</p>
+      <h3 id="media-archive">List, download &amp; merge clips</h3>
+      <p><span class="pill get">GET</span> <code>/sessions/:id/media</code> lists saved audio and video clips and the merged <code>recording</code>. <span class="pill get">GET</span> <code>/sessions/:id/media/:kind/:file</code> downloads a clip or the recording. <span class="pill post">POST</span> <code>/sessions/:id/audio/finalize</code> joins all audio chunks into one recording with ffmpeg (<code>recording.webm</code> or <code>recording.m4a</code>; the chunks stay on disk). These calls accept the API key or the session upload token. The display feed also includes <code>recording</code>.</p>
+      <p><strong>After the session ends:</strong> the same session accepts audio and video for the post-end upload window (default 15 minutes, <code>POST_END_UPLOAD_WINDOW_MS</code>). Send the final clip and any delayed clips inside the window; later uploads return <code>409 upload_window_closed</code>. The session view shows <code>mediaUploadOpen</code> and <code>mediaUploadUntil</code>.</p>
 
       <h2 id="livekit">Live audio &amp; video (LiveKit)</h2>
       <p>Live watching uses LiveKit. Tokens are short-lived (default 15 minutes, <code>LIVEKIT_TOKEN_TTL_SECONDS</code>) and bound to the session's current room <code>sos-&lt;id&gt;-&lt;epoch&gt;</code>.</p>
@@ -323,6 +353,11 @@ GET {{BASE}}/api/partner/v1/feed/stream?token=ssos_pub_...</code></pre>
           <tr><td>429</td><td><code>concurrent_limit</code></td><td>Too many active SOS sessions at once.</td></tr>
           <tr><td>409</td><td><code>session_ended</code></td><td>This <code>external_ref</code> belongs to an ended SOS.</td></tr>
           <tr><td>409</td><td><code>upload_window_closed</code></td><td>The post-end media upload window has closed.</td></tr>
+          <tr><td>409</td><td><code>chunk_conflict</code></td><td>Different bytes were sent for an existing <code>seq</code>.</td></tr>
+          <tr><td>415</td><td><code>unsupported_media</code></td><td>The upload is not a WebM or MP4 file (for example a timeslice fragment).</td></tr>
+          <tr><td>415</td><td><code>invalid_media</code></td><td>The clip could not be read, or it has no audio/video stream.</td></tr>
+          <tr><td>413</td><td><code>payload_too_large</code></td><td>Clip is over 25 MB (audio) or 40 MB (video).</td></tr>
+          <tr><td>401</td><td><code>invalid_upload_token</code></td><td>The session upload token is invalid or expired.</td></tr>
           <tr><td>404</td><td><code>session_not_found</code></td><td>No such session for this key.</td></tr>
           <tr><td>413</td><td><code>metadata_too_large</code></td><td><code>user</code> and <code>metadata</code> are too large.</td></tr>
           <tr><td>400</td><td><code>lat_lng_required</code></td><td>Location body needs numeric <code>lat</code> and <code>lng</code>.</td></tr>

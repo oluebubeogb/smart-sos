@@ -93,9 +93,9 @@ export async function addEvent(id, ev, client = pool) {
     [id, ev.ts || Date.now(), ev.type, JSON.stringify({ message: ev.message ?? null, data: ev.data ?? null })]);
 }
 export async function addMedia(m, client = pool) {
-  await client.query(`INSERT INTO media_files(session_id,kind,cam,rel_path,name,bytes,mime,seq,merged) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+  await client.query(`INSERT INTO media_files(session_id,kind,cam,rel_path,name,bytes,mime,seq,merged,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
     ON CONFLICT(session_id,rel_path) DO UPDATE SET bytes=EXCLUDED.bytes`,
-    [m.sessionId, m.kind, m.cam || null, m.relPath, m.name, m.bytes ?? null, m.mime || null, m.seq ?? null, !!m.merged]);
+    [m.sessionId, m.kind, m.cam || null, m.relPath, m.name, m.bytes ?? null, m.mime || null, m.seq ?? null, !!m.merged, m.durationMs ?? null]);
 }
 
 function rowToSession(r) {

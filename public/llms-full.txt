@@ -68,6 +68,14 @@ Upload self-contained clips of about 60 seconds. Media counts toward the client'
 
 - Audio: `POST /sessions/:id/audio`, formats `audio/webm` or `audio/mp4`, max 25 MB.
 - Video with sound: `POST /sessions/:id/video?cam=rear|front`, formats `video/webm` or `video/mp4`, max 40 MB.
+- Make each clip by stopping `MediaRecorder` after about 60 s, uploading the blob, then starting a new recorder. Do not use `MediaRecorder.start(timeslice)`: later pieces have no header and get `415 unsupported_media`.
+- Post the raw clip body with the clip's content type, or a multipart form with any single file field.
+- Each upload must be a complete WebM/MP4 clip with the right stream: `415 unsupported_media` (not WebM/MP4) or `415 invalid_media` (unreadable or wrong stream).
+- Order: send `?seq=0`, `?seq=1`, … or `X-Chunk-Index` to control chunk order; the response returns `seq`. Same `seq` + same bytes = retry; different bytes = `409 chunk_conflict`.
+- Retries: send `Idempotency-Key`; a repeat returns `idempotent:true` and does not make a duplicate chunk.
+- Size: audio max 25 MB, video max 40 MB; larger bodies return `413 payload_too_large`.
+- Browser uploads: CORS is enabled for `/api/partner/v1`. The origin must be in the key's Allowed origins (else `403 origin_not_allowed`). `POST /sessions` returns a short-lived `uploadToken` (default 30 min, `UPLOAD_TOKEN_TTL_SECONDS`); send it as `X-Session-Token` on the media routes. Renew with `POST /sessions/:id/upload-token` (API key). Keep the secret API key out of browsers.
+- Archive: `GET /sessions/:id/media` lists clips and the merged recording; `GET /sessions/:id/media/:kind/:file` downloads a clip or recording; `POST /sessions/:id/audio/finalize` joins all audio chunks into one recording with ffmpeg (`recording.webm` or `recording.m4a`, chunks stay). Media routes accept the API key or the session upload token.
 
 Example:
 
@@ -79,7 +87,7 @@ curl -X POST "{{BASE}}/api/partner/v1/sessions/a1b2c3d4/video?cam=front" \
   -H "X-API-Key: $SSOS_API_KEY" -H "Content-Type: video/webm" --data-binary @clip.webm
 ```
 
-LiveKit alone does not save clips: apps must upload complete clips to these endpoints. After the session ends, the same session still accepts media for the post-end upload window (default 15 minutes, `POST_END_UPLOAD_WINDOW_MS`). Later uploads return `409 upload_window_closed`.
+LiveKit alone does not save clips: apps must upload complete clips to these endpoints. After the session ends, the same session still accepts media for the post-end upload window (default 15 minutes, `POST_END_UPLOAD_WINDOW_MS`). Send the final and delayed clips inside the window; later uploads return `409 upload_window_closed`.
 
 ## Live audio and video (LiveKit)
 
@@ -151,7 +159,8 @@ Usage warnings: at 80% and 95% of any limit Smart SOS sends an email (when SMTP 
 - `403 read_token_is_read_only`, `403 origin_not_allowed`, `403 no_client_linked`
 - `402 plan_expired_or_missing`, `402 client_suspended`, `402 session_limit_reached`, `402 storage_limit_reached`, `402 device_limit_reached`, `402 api_key_limit_reached`
 - `429 concurrent_limit`
-- `409 session_ended`, `409 upload_window_closed`
+- `409 session_ended`, `409 upload_window_closed`, `409 chunk_conflict`
+- `415 unsupported_media`, `415 invalid_media`, `413 payload_too_large`, `401 invalid_upload_token`, `403 upload_token_session_mismatch`, `400 no_media`
 - `404 session_not_found`
 - `413 metadata_too_large`
 - `400 lat_lng_required`, `400 type_required`, `400 operator_id_required`

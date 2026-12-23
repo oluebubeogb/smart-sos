@@ -1278,36 +1278,147 @@ app.get("/api/session/:id/status", (req, res) => {
 // =====================================================================
 // media (audio + video, separate streams; files on disk, metadata in DB)
 // =====================================================================
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
+const MB = 1024 * 1024;
+const AUDIO_MAX_BYTES = 25 * MB, VIDEO_MAX_BYTES = 40 * MB;
+// Accept any file field name (audio, video, file, ...) and enforce the per-kind size limit.
+const uploadAudio = multer({ storage: multer.memoryStorage(), limits: { fileSize: AUDIO_MAX_BYTES } });
+const uploadVideo = multer({ storage: multer.memoryStorage(), limits: { fileSize: VIDEO_MAX_BYTES } });
 const sessionAudioDir = (id) => path.join(AUDIO_DIR, id);
 const sessionVideoDir = (id) => path.join(VIDEO_DIR, id);
-function audioExtFor(mime) { if (!mime) return "webm"; return /mp4|m4a|aac/.test(mime) ? "m4a" : "webm"; }
-function videoExtFor(mime) { return mime && mime.includes("mp4") ? "mp4" : "webm"; }
-function videoCamSafe(cam) { return String(cam || "cam").toLowerCase().replace(/[^a-z0-9_-]/g, "") || "cam"; }
+// Raw body parser for non-multipart requests: any content type is read and the real container is detected from the bytes.
+const rawBody = (limit) => express.raw({ type: (req) => !/^multipart\/form-data/i.test(req.headers["content-type"] || ""), limit });
+const rawAudio = rawBody(AUDIO_MAX_BYTES), rawVideo = rawBody(VIDEO_MAX_BYTES);
+function videoCamSafe(cam) { return String(cam || "cam").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "cam"; }
 function bufFromReq(req) {
-  if (req.file && req.file.buffer) return { buf: req.file.buffer, mime: req.file.mimetype };
+  const f = req.file || (Array.isArray(req.files) ? req.files[0] : null);
+  if (f && f.buffer) return { buf: f.buffer, mime: f.mimetype };
   if (Buffer.isBuffer(req.body) && req.body.length) return { buf: req.body, mime: req.headers["content-type"] };
   return { buf: null, mime: null };
 }
-async function saveMedia(s, kind, buf, mime, cam) {
+function mediaUploadOpts(req) {
+  const form = req.body && !Buffer.isBuffer(req.body) ? req.body : {};
+  const seqRaw = String(req.query.seq ?? req.query.index ?? req.headers["x-chunk-index"] ?? form.seq ?? form.index ?? "").trim();
+  const seq = /^\d{1,9}$/.test(seqRaw) ? parseInt(seqRaw, 10) : null;
+  const idemRaw = String(req.headers["idempotency-key"] || req.query.idempotency_key || form.idempotency_key || "").trim();
+  const idempotencyKey = idemRaw ? idemRaw.slice(0, 120) : null;
+  const cam = videoCamSafe(req.query.cam || req.headers["x-sos-cam"] || form.cam || "cam");
+  return { seq, idempotencyKey, cam };
+}
+// ---- chunk validation: only complete, playable WebM (EBML) or MP4 clips are stored ----
+function detectContainer(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return "webm";
+  if (buf.toString("latin1", 4, 8) === "ftyp") return "mp4";
+  return null;
+}
+const FFPROBE = process.env.FFPROBE_PATH || (process.env.FFMPEG_PATH ? path.join(path.dirname(process.env.FFMPEG_PATH), process.platform === "win32" ? "ffprobe.exe" : "ffprobe") : "ffprobe");
+const MEDIA_PROBE = !/^(0|false|off)$/i.test(String(process.env.MEDIA_PROBE ?? "1"));
+function runFfprobe(fp) {
+  return new Promise((resolve) => {
+    let out = "", err = "", p;
+    try { p = spawn(FFPROBE, ["-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", fp]); }
+    catch { return resolve({ unavailable: true }); }
+    p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
+    p.on("error", () => resolve({ unavailable: true }));
+    p.on("close", (code) => {
+      if (code !== 0) return resolve({ ok: false, error: err.trim().split("\n").slice(-1)[0] || "ffprobe exit " + code });
+      try {
+        const j = JSON.parse(out || "{}");
+        const streams = (j.streams || []).map((x) => x.codec_type).filter(Boolean);
+        const dur = Number(j.format && j.format.duration);
+        resolve({ ok: true, streams, duration: Number.isFinite(dur) && dur > 0 ? dur : null });
+      } catch { resolve({ ok: false, error: "ffprobe output unreadable" }); }
+    });
+  });
+}
+function mediaErr(status, code, message) { const e = new Error(message || code); e.status = status; e.code = code; return e; }
+async function validateClip(fp, kind, container) {
+  if (!container) throw mediaErr(415, "unsupported_media", "Clip is not a WebM or MP4 file. Send one complete, playable clip per request (restart MediaRecorder about every 60 s; do not send timeslice fragments).");
+  if (!MEDIA_PROBE) return null;
+  const pr = await runFfprobe(fp);
+  if (pr.unavailable) return null; // ffprobe not installed: accept on the file signature
+  if (!pr.ok) throw mediaErr(415, "invalid_media", "Clip could not be read as a media file (" + pr.error + "). Send a complete, playable WebM/MP4 clip.");
+  if (kind === "audio" && !pr.streams.includes("audio")) throw mediaErr(415, "invalid_media", "Clip has no audio stream.");
+  if (kind === "video" && !pr.streams.includes("video")) throw mediaErr(415, "invalid_media", "Clip has no video stream.");
+  return pr;
+}
+// One upload at a time per session+kind+cam, so two chunks never get the same number or overwrite each other.
+const mediaLocks = new Map();
+function withMediaLock(key, fn) {
+  const prev = mediaLocks.get(key) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => {}, () => {});
+  mediaLocks.set(key, tail);
+  tail.finally(() => { if (mediaLocks.get(key) === tail) mediaLocks.delete(key); });
+  return run;
+}
+// Idempotency: a retried upload with the same Idempotency-Key returns the first saved chunk instead of a duplicate.
+const idemCache = new Map();
+function cacheIdem(key, value) {
+  idemCache.set(key, value);
+  while (idemCache.size > 5000) idemCache.delete(idemCache.keys().next().value);
+}
+async function saveMedia(s, kind, buf, mime, cam, opts = {}) {
   const dir = kind === "audio" ? sessionAudioDir(s.id) : sessionVideoDir(s.id);
-  await fsp.mkdir(dir, { recursive: true }).catch(() => {});
-  let existing = [];
-  const prefix = kind === "audio" ? "chunk-" : "video-" + cam + "-";
-  try { existing = (await fsp.readdir(dir)).filter((f) => f.startsWith(prefix) && /-\d+\.\w+$/.test(f)); } catch {}
-  const seq = existing.length;
-  const name = prefix + String(seq).padStart(4, "0") + "." + (kind === "audio" ? audioExtFor(mime) : videoExtFor(mime));
-  await fsp.writeFile(path.join(dir, name), buf);
-  const list = kind === "audio" ? s.audioFiles : s.videoFiles;
-  if (!list.includes(name)) list.push(name);
-  bg(db.addMedia({ sessionId: s.id, kind, cam: kind === "video" ? cam : null, relPath: kind + "/" + s.id + "/" + name, name, bytes: buf.length, mime: mime || null, seq }));
-  const msg = kind === "audio"
-    ? { type: "audio", sessionId: s.id, file: name, count: s.audioFiles.length }
-    : { type: "video", sessionId: s.id, file: name, cam, count: s.videoFiles.length };
-  broadcast(msg);
-  const mk = s.keyId && keysById.get(s.keyId);
-  if (mk) await recordStorageUsage(mk, buf.length);
-  return name;
+  const container = detectContainer(buf);
+  if (!container) throw mediaErr(415, "unsupported_media", "Clip is not a WebM or MP4 file. Send one complete, playable clip per request (restart MediaRecorder about every 60 s; do not send timeslice fragments).");
+  const camSafe = kind === "video" ? videoCamSafe(cam) : "cam";
+  const prefix = kind === "audio" ? "chunk-" : "video-" + camSafe + "-";
+  const lockKey = s.id + ":" + kind + (kind === "video" ? ":" + camSafe : "");
+  const idemKey = opts.idempotencyKey ? s.id + ":" + opts.idempotencyKey : null;
+  if (idemKey && idemCache.has(idemKey)) return { ...idemCache.get(idemKey), idempotent: true };
+  return withMediaLock(lockKey, async () => {
+    if (idemKey && idemCache.has(idemKey)) return { ...idemCache.get(idemKey), idempotent: true };
+    await fsp.mkdir(dir, { recursive: true }).catch(() => {});
+    const ext = kind === "audio" ? (container === "mp4" ? "m4a" : "webm") : (container === "mp4" ? "mp4" : "webm");
+    const storedMime = (kind === "audio" ? "audio/" : "video/") + (ext === "m4a" || ext === "mp4" ? "mp4" : "webm");
+    const seqOf = (f) => parseInt((f.match(/-(\d+)\.\w+$/) || [])[1] || "0", 10);
+    const readChunks = async () => (await fsp.readdir(dir).catch(() => [])).filter((f) => f.startsWith(prefix) && /-\d+\.(webm|mp4|m4a)$/i.test(f));
+    const wanted = Number.isInteger(opts.seq) && opts.seq >= 0 ? opts.seq : null;
+    let name, seq, created = false;
+    if (wanted !== null) {
+      seq = wanted;
+      const existing = (await readChunks()).find((f) => seqOf(f) === seq);
+      if (existing) {
+        const st = await fsp.stat(path.join(dir, existing)).catch(() => null);
+        if (st && st.size === buf.length) { // retry of the same clip
+          const out = { kind, name: existing, seq, bytes: st.size, mime: storedMime, idempotent: true };
+          if (idemKey) cacheIdem(idemKey, out);
+          return out;
+        }
+        throw mediaErr(409, "chunk_conflict", "A different clip already exists at seq " + seq + ". Use a new seq, or resend the same clip bytes with the same Idempotency-Key.");
+      }
+      name = prefix + String(seq).padStart(4, "0") + "." + ext;
+      await fsp.writeFile(path.join(dir, name), buf, { flag: "wx" });
+      created = true;
+    } else {
+      for (let attempt = 0; attempt < 1000 && !created; attempt++) {
+        const names = await readChunks();
+        seq = names.reduce((m, f) => Math.max(m, seqOf(f)), -1) + 1;
+        name = prefix + String(seq).padStart(4, "0") + "." + ext;
+        try { await fsp.writeFile(path.join(dir, name), buf, { flag: "wx" }); created = true; }
+        catch (e) { if (e.code !== "EEXIST") throw e; }
+      }
+      if (!created) throw mediaErr(500, "write_failed", "Could not allocate a chunk number.");
+    }
+    const fp = path.join(dir, name);
+    let probe = null;
+    if (created) {
+      try { probe = await validateClip(fp, kind, container); }
+      catch (e) { await fsp.unlink(fp).catch(() => {}); throw e; }
+    }
+    const list = kind === "audio" ? s.audioFiles : s.videoFiles;
+    if (!list.includes(name)) list.push(name);
+    bg(db.addMedia({ sessionId: s.id, kind, cam: kind === "video" ? camSafe : null, relPath: kind + "/" + s.id + "/" + name, name, bytes: buf.length, mime: storedMime, seq, ...(probe?.duration ? { durationMs: Math.round(probe.duration * 1000) } : {}) }));
+    broadcast(kind === "audio"
+      ? { type: "audio", sessionId: s.id, file: name, count: s.audioFiles.length }
+      : { type: "video", sessionId: s.id, file: name, cam: camSafe, count: s.videoFiles.length });
+    const mk = s.keyId && keysById.get(s.keyId);
+    if (mk) await recordStorageUsage(mk, buf.length);
+    const out = { kind, name, seq, bytes: buf.length, mime: storedMime };
+    if (idemKey) cacheIdem(idemKey, out);
+    return out;
+  });
 }
 
 // Post-end media window: final partial + delayed (offline) clips may still upload to the SAME ended session.
@@ -1316,42 +1427,79 @@ function mediaUploadUntil(s) { return s.active ? null : (s.endedAt ? s.endedAt +
 function mediaUploadOpen(s) { return !!s.active || (!!s.endedAt && Date.now() - s.endedAt < POST_END_UPLOAD_WINDOW_MS); }
 function uploadClosed(res, s) {
   return res.status(409).json({ error: "upload_window_closed", sessionId: s.id, endedAt: s.endedAt || null, uploadsOpenUntil: mediaUploadUntil(s),
-    message: "This SOS ended and its post-end media upload window (" + Math.round(POST_END_UPLOAD_WINDOW_MS / 60000) + " min) has closed. Discard these clips; do not start a new SOS for backfill." });
+    message: "This SOS ended and its post-end media upload window (" + Math.round(POST_END_UPLOAD_WINDOW_MS / 60000) + " min, POST_END_UPLOAD_WINDOW_MS) has closed, so new chunks are no longer accepted. Send the final clip and any delayed clips inside the window; to allow more time, raise POST_END_UPLOAD_WINDOW_MS." });
 }
 
-app.post("/api/session/:id/audio",
-  express.raw({ type: ["audio/*", "application/octet-stream"], limit: "25mb" }), upload.single("audio"),
+app.post("/api/session/:id/audio", rawAudio, uploadAudio.any(),
   async (req, res) => {
     const s = sessions.get(req.params.id);
     if (!s) return res.status(404).json({ error: "no session" });
     if (!mediaUploadOpen(s)) return uploadClosed(res, s);
     const ev = await sessionMediaBilling(s);
     if (ev?.deny) { const mk = s.keyId && keysById.get(s.keyId); if (mk) logBillingDeny(mk, "/api/session/" + s.id + "/audio", ev.deny, s.id); return res.status(ev.deny.status).json(ev.deny.body); }
-    const { buf, mime } = bufFromReq(req);
+    const { buf } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no audio body" });
-    try { const file = await saveMedia(s, "audio", buf, mime); res.json({ ok: true, file, count: s.audioFiles.length }); }
-    catch (e) { res.status(500).json({ error: "write failed", detail: e.message }); }
+    const o = mediaUploadOpts(req);
+    try {
+      const saved = await saveMedia(s, "audio", buf, null, null, { seq: o.seq, idempotencyKey: o.idempotencyKey });
+      res.json({ ok: true, file: saved.name, seq: saved.seq, bytes: saved.bytes, idempotent: !!saved.idempotent, count: s.audioFiles.length });
+    }
+    catch (e) { if (e.status) return res.status(e.status).json({ error: e.code, message: e.message }); res.status(500).json({ error: "write failed", detail: e.message }); }
   });
 
+// Join saved audio chunks into one recording with ffmpeg (lossless concat when possible, re-encode when mixed).
+async function concatAudioToFile(dir, chunks, out, outExt) {
+  const list = out + ".list.txt";
+  await fsp.writeFile(list, chunks.map((f) => "file '" + path.join(dir, f).replace(/'/g, "'\\''") + "'").join("\n"));
+  await runFfmpeg(["-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list, "-vn", "-c", "copy", ...(outExt === "webm" ? [] : ["-movflags", "+faststart"]), out]);
+}
+async function reencodeAudioToFile(dir, chunks, out) {
+  const inputs = chunks.flatMap((f) => ["-i", path.join(dir, f)]);
+  const fc = chunks.map((_, i) => `[${i}:a:0]aresample=48000,aformat=channel_layouts=mono[a${i}]`).join(";") + ";" + chunks.map((_, i) => `[a${i}]`).join("") + `concat=n=${chunks.length}:v=0:a=1[a]`;
+  await runFfmpeg([...inputs, "-filter_complex", fc, "-map", "[a]", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", out]);
+}
+async function finalizeSessionAudio(s) {
+  const dir = sessionAudioDir(s.id);
+  const chunks = await listAudio(s.id);
+  if (!chunks.length) throw mediaErr(400, "no_media", "No saved audio chunks for this session yet.");
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "sos-fin-"));
+  try {
+    const haveFf = await ffmpegAvailable();
+    const exts = new Set(chunks.map((f) => extOf(f)));
+    let outExt = exts.size === 1 ? [...exts][0] : "m4a";
+    let out = path.join(tmp, "recording." + outExt);
+    if (haveFf) {
+      try { await concatAudioToFile(dir, chunks, out, outExt); }
+      catch (e) {
+        console.warn("finalize copy-concat failed, re-encoding:", s.id, e.message);
+        outExt = "m4a"; out = path.join(tmp, "recording." + outExt);
+        await reencodeAudioToFile(dir, chunks, out);
+      }
+    } else {
+      if (exts.size !== 1 || !exts.has("webm")) throw mediaErr(501, "ffmpeg_unavailable", "ffmpeg is not installed on the server, so mixed or m4a chunks cannot be joined.");
+      const buffers = [];
+      for (const c of chunks) buffers.push(await fsp.readFile(path.join(dir, c)));
+      await fsp.writeFile(out, Buffer.concat(buffers));
+    }
+    for (const f of await fsp.readdir(dir).catch(() => [])) {
+      if (/^recording\.(webm|m4a)$/.test(f)) await fsp.unlink(path.join(dir, f)).catch(() => {});
+    }
+    const recording = "recording." + outExt;
+    await fsp.copyFile(out, path.join(dir, recording));
+    const st = await fsp.stat(path.join(dir, recording));
+    s.audioFiles = (s.audioFiles || []).filter((f) => !/^recording\./.test(f));
+    s.audioFiles.push(recording);
+    bg(db.q("DELETE FROM media_files WHERE session_id=$1 AND name LIKE 'recording.%'", [s.id]));
+    bg(db.addMedia({ sessionId: s.id, kind: "audio", relPath: "audio/" + s.id + "/" + recording, name: recording, bytes: st.size, mime: outExt === "m4a" ? "audio/mp4" : "audio/webm", merged: true }));
+    broadcast({ type: "audio", sessionId: s.id, file: recording, count: s.audioFiles.length });
+    return { recording, chunks: chunks.length, bytes: st.size, codec: haveFf ? "ffmpeg" : "concat" };
+  } finally { fsp.rm(tmp, { recursive: true, force: true }).catch(() => {}); }
+}
 app.post("/api/session/:id/audio/finalize", async (req, res) => {
   const s = sessions.get(req.params.id);
   if (!s) return res.status(404).json({ error: "no session" });
-  const dir = sessionAudioDir(s.id);
-  let chunks = [];
-  try { chunks = (await fsp.readdir(dir)).filter((f) => /^chunk-\d+\.webm$/.test(f)).sort(); } catch {}
-  let recording = null;
-  if (chunks.length) {
-    try {
-      const buffers = [];
-      for (const c of chunks) buffers.push(await fsp.readFile(path.join(dir, c)));
-      const all = Buffer.concat(buffers);
-      await fsp.writeFile(path.join(dir, "recording.webm"), all);
-      recording = "recording.webm";
-      if (!s.audioFiles.includes(recording)) s.audioFiles.push(recording);
-      bg(db.addMedia({ sessionId: s.id, kind: "audio", relPath: "audio/" + s.id + "/recording.webm", name: recording, bytes: all.length, mime: "audio/webm", merged: true }));
-    } catch (e) { console.error("finalize concat failed", s.id, e.message); }
-  }
-  res.json({ ok: true, recording, chunks: chunks.length, keptChunks: true });
+  try { res.json({ ok: true, ...(await finalizeSessionAudio(s)), keptChunks: true }); }
+  catch (e) { res.status(e.status || 500).json({ error: e.code || "finalize_failed", message: e.message }); }
 });
 
 function sendFileRange(req, res, fp, type) {
@@ -1405,19 +1553,21 @@ app.get("/api/session/:id/audio", requireAdmin, adminSession, async (req, res) =
 });
 app.get("/api/session/:id/audio/:file", requireAdmin, adminSession, (req, res) => sendAudio(req, res, req.sos, req.params.file));
 
-app.post("/api/session/:id/video",
-  express.raw({ type: ["video/*", "application/octet-stream"], limit: "40mb" }), upload.single("video"),
+app.post("/api/session/:id/video", rawVideo, uploadVideo.any(),
   async (req, res) => {
     const s = sessions.get(req.params.id);
     if (!s) return res.status(404).json({ error: "no session" });
     if (!mediaUploadOpen(s)) return uploadClosed(res, s);
     const ev = await sessionMediaBilling(s);
     if (ev?.deny) { const mk = s.keyId && keysById.get(s.keyId); if (mk) logBillingDeny(mk, "/api/session/" + s.id + "/video", ev.deny, s.id); return res.status(ev.deny.status).json(ev.deny.body); }
-    const { buf, mime } = bufFromReq(req);
+    const { buf } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no video body" });
-    const cam = videoCamSafe(req.query.cam || req.headers["x-sos-cam"] || "cam");
-    try { const file = await saveMedia(s, "video", buf, mime, cam); res.json({ ok: true, file, cam, count: s.videoFiles.length }); }
-    catch (e) { res.status(500).json({ error: "write failed", detail: e.message }); }
+    const o = mediaUploadOpts(req);
+    try {
+      const saved = await saveMedia(s, "video", buf, null, o.cam, { seq: o.seq, idempotencyKey: o.idempotencyKey });
+      res.json({ ok: true, file: saved.name, cam: o.cam, seq: saved.seq, bytes: saved.bytes, idempotent: !!saved.idempotent, count: s.videoFiles.length });
+    }
+    catch (e) { if (e.status) return res.status(e.status).json({ error: e.code, message: e.message }); res.status(500).json({ error: "write failed", detail: e.message }); }
   });
 app.get("/api/session/:id/video", requireAdmin, adminSession, async (req, res) => {
   const s = req.sos;
@@ -1520,6 +1670,74 @@ async function sendExport(res, fp, id, kind, tmp) {
 // partner / integration API  (/api/partner/v1)
 // =====================================================================
 const P = "/api/partner/v1";
+// ---- CORS + short-lived session upload tokens (browser chunk uploads) ----
+const UPLOAD_TOKEN_TTL = Math.max(60, Math.min(14400, parseInt(process.env.UPLOAD_TOKEN_TTL_SECONDS || "1800", 10) || 1800));
+const UPLOAD_TOKEN_SECRET = crypto.createHmac("sha256", SESSION_SECRET).update("ssos-upload-token-v1").digest();
+function mintUploadToken(s) {
+  const exp = Date.now() + UPLOAD_TOKEN_TTL * 1000;
+  const body = Buffer.from(JSON.stringify({ sid: s.id, k: s.keyId, exp })).toString("base64url");
+  const sig = crypto.createHmac("sha256", UPLOAD_TOKEN_SECRET).update(body).digest("base64url");
+  return { uploadToken: body + "." + sig, uploadTokenExpiresAt: exp, uploadTokenTtlSeconds: UPLOAD_TOKEN_TTL };
+}
+function verifyUploadToken(tok) {
+  const [body, sig] = String(tok || "").split(".");
+  if (!body || !sig) return null;
+  const want = crypto.createHmac("sha256", UPLOAD_TOKEN_SECRET).update(body).digest("base64url");
+  if (!safeEq(sig, want)) return null;
+  try {
+    const p = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (!p || typeof p.sid !== "string" || typeof p.exp !== "number" || p.exp < Date.now()) return null;
+    return p;
+  } catch { return null; }
+}
+const CORS_ALLOW_HEADERS = "X-API-Key, Authorization, Content-Type, X-Session-Token, X-Read-Token, X-Sos-Cam, X-Chunk-Index, Idempotency-Key";
+const CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS";
+// Preflight does not carry the API key: answer it with the origin echoed, then the real request checks the key's allowed origins.
+app.options(P + "/*", (req, res) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+    res.setHeader("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+    res.setHeader("Access-Control-Max-Age", "600");
+  }
+  res.status(204).end();
+});
+function partnerCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, Accept-Ranges, Content-Length");
+  }
+}
+// Browser callers (Origin header present) must come from the key's allowed origins.
+function checkPartnerOrigin(req, res, k) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (originAllowed(k, origin)) { partnerCorsHeaders(req, res); return true; }
+  res.status(403).json({ error: "origin_not_allowed", origin, message: "This browser origin is not in the key's allowed origins. Add it to the API key's Allowed origins, or call the API from your server." });
+  return false;
+}
+// Media routes accept the secret API key (server-side) or a short-lived per-session upload token (browser).
+function requirePartnerMedia(req, res, next) {
+  const st = req.headers["x-session-token"];
+  if (!st) return requirePartner(req, res, next);
+  const p = verifyUploadToken(st);
+  if (!p) return res.status(401).json({ error: "invalid_upload_token", message: "Upload token is invalid or expired. Mint a new one with POST /sessions/:id/upload-token." });
+  if (req.params.id !== p.sid) return res.status(403).json({ error: "upload_token_session_mismatch", message: "This upload token belongs to another session." });
+  const k = keysById.get(p.k);
+  if (!k) return res.status(401).json({ error: "invalid_api_key" });
+  if (!k.enabled) return res.status(401).json({ error: "api_key_disabled" });
+  const s = sessions.get(req.params.id);
+  if (!s || s.keyId !== k.id) return res.status(404).json({ error: "session_not_found" });
+  if (!checkPartnerOrigin(req, res, k)) return;
+  req.key = k; req.partner = k.partner; req.uploadToken = p;
+  pendingLastUsed.set(k.id, Date.now());
+  logActivity(req, res, k);
+  next();
+}
 function extractKey(req) {
   let key = req.headers["x-api-key"] || "";
   const auth = req.headers.authorization || "";
@@ -1544,6 +1762,15 @@ const ERR_HINTS = {
   operator_id_required: "Missing operator_id in the request body.",
   "bad kind": "Unknown media kind in the URL — use audio or video.",
   rate_limited: "Too many requests — slow down and retry.",
+  unsupported_media: "The clip is not a WebM or MP4 file — upload one complete, playable WebM/MP4 clip per request (restart MediaRecorder about every 60 s; do not use timeslice fragments).",
+  invalid_media: "The clip could not be read as media, or it has no audio/video stream — make sure each upload is a complete, playable clip.",
+  chunk_conflict: "A different clip already exists at that seq — use a new seq, or send the same clip again with the same Idempotency-Key.",
+  payload_too_large: "Clip is too large — audio max 25 MB, video max 40 MB per clip. Upload shorter clips (about 60 s).",
+  bad_upload: "Upload form error — send one file field, or post the raw clip body with Content-Type audio/webm, audio/mp4, video/webm or video/mp4.",
+  invalid_upload_token: "Upload token is invalid or expired — mint a new one with POST /sessions/:id/upload-token.",
+  upload_token_session_mismatch: "This upload token belongs to another session.",
+  no_media: "No saved audio chunks for this session yet.",
+  ffmpeg_unavailable: "ffmpeg is not installed on the server, so mixed or m4a chunks cannot be joined.",
   no_client_linked: "This API key is not linked to a client account — assign it to a client in Clients.",
   plan_expired_or_missing: "The client has no active subscription (expired or not assigned) — assign or renew a package in Clients.",
   client_suspended: "The client account is suspended — reactivate it in Clients.",
@@ -1586,6 +1813,7 @@ function requirePartner(req, res, next) {
   const k = keysByHash.get(sha256(key));
   if (!k) return res.status(401).json({ error: "invalid_api_key" });
   if (!k.enabled) return res.status(401).json({ error: "api_key_disabled" });
+  if (!checkPartnerOrigin(req, res, k)) return;
   req.key = k; req.partner = k.partner;
   pendingLastUsed.set(k.id, Date.now());
   logActivity(req, res, k);
@@ -1633,7 +1861,7 @@ app.post(P + "/sessions", requirePartner, billingGuard("sos"), async (req, res) 
       if (s.keyId === req.key.id && s.externalRef === ext) {
         if (!s.active && !b.force_new) return res.status(409).json({ error: "session_ended", sessionId: s.id, external_ref: ext, endedAt: s.endedAt || null, message: "This external_ref belongs to an ended SOS. Use a new external_ref (or force_new:true) to open a new SOS." });
         if (s.active) {
-          const out = { ...partnerView(s), duplicate: true };
+          const out = { ...partnerView(s), ...mintUploadToken(s), duplicate: true };
           if (b.want_livekit) out.livekit = await mintFor(s, partnerIdentity(req, s, "publisher", b.device_id), { canPublish: true, canSubscribe: false });
           return res.json(out);
         }
@@ -1668,7 +1896,7 @@ app.post(P + "/sessions", requirePartner, billingGuard("sos"), async (req, res) 
   if (s.locations.length) bg(db.addLocations(id, s.locations));
   if (s.nearby.length) bg(db.addNearby(id, s.nearby));
   broadcast({ type: "alert", session: publicSession(s) });
-  const out = { ...partnerView(s) };
+  const out = { ...partnerView(s), ...mintUploadToken(s) };
   await lkCreateRoom(s.room);
   if (b.want_livekit) out.livekit = await mintFor(s, partnerIdentity(req, s, "publisher", b.device_id), { canPublish: true, canSubscribe: false });
   notifyPartner(s, "session.created");
@@ -1704,25 +1932,54 @@ app.post(P + "/sessions/:id/events", requirePartner, partnerSession, billingGuar
   broadcast({ type: "status", sessionId: s.id, event: ev, session: publicSession(s) });
   res.json({ ok: true });
 });
-app.post(P + "/sessions/:id/audio", requirePartner, partnerSession, billingGuard("media"),
-  express.raw({ type: ["audio/*", "application/octet-stream"], limit: "25mb" }), upload.single("audio"),
+// Short-lived upload token for browser chunk uploads (keeps the secret API key off the browser).
+app.post(P + "/sessions/:id/upload-token", requirePartner, partnerSession, (req, res) => res.json({ ...mintUploadToken(req.sos), sessionId: req.sos.id }));
+// Audio/video chunks: API key (server) or X-Session-Token (browser). Raw body or any multipart file field.
+app.post(P + "/sessions/:id/audio", requirePartnerMedia, partnerSession, billingGuard("media"), rawAudio, uploadAudio.any(),
   async (req, res) => {
     if (!mediaUploadOpen(req.sos)) return uploadClosed(res, req.sos);
-    const { buf, mime } = bufFromReq(req);
+    const { buf } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no_audio_body" });
-    try { res.json({ ok: true, file: await saveMedia(req.sos, "audio", buf, mime) }); }
-    catch { res.status(500).json({ error: "write_failed" }); }
+    const o = mediaUploadOpts(req);
+    try {
+      const saved = await saveMedia(req.sos, "audio", buf, null, null, { seq: o.seq, idempotencyKey: o.idempotencyKey });
+      res.json({ ok: true, file: saved.name, seq: saved.seq, bytes: saved.bytes, mime: saved.mime, idempotent: !!saved.idempotent });
+    }
+    catch (e) { if (e.status) return res.status(e.status).json({ error: e.code, message: e.message }); res.status(500).json({ error: "write_failed", message: e.message }); }
   });
-app.post(P + "/sessions/:id/video", requirePartner, partnerSession, billingGuard("media"),
-  express.raw({ type: ["video/*", "application/octet-stream"], limit: "40mb" }), upload.single("video"),
+app.post(P + "/sessions/:id/video", requirePartnerMedia, partnerSession, billingGuard("media"), rawVideo, uploadVideo.any(),
   async (req, res) => {
     if (!mediaUploadOpen(req.sos)) return uploadClosed(res, req.sos);
-    const { buf, mime } = bufFromReq(req);
+    const { buf } = bufFromReq(req);
     if (!buf || !buf.length) return res.status(400).json({ error: "no_video_body" });
-    const cam = videoCamSafe(req.query.cam || req.headers["x-sos-cam"] || req.body?.cam || "cam");
-    try { res.json({ ok: true, file: await saveMedia(req.sos, "video", buf, mime, cam), cam }); }
-    catch { res.status(500).json({ error: "write_failed" }); }
+    const o = mediaUploadOpts(req);
+    try {
+      const saved = await saveMedia(req.sos, "video", buf, null, o.cam, { seq: o.seq, idempotencyKey: o.idempotencyKey });
+      res.json({ ok: true, file: saved.name, cam: o.cam, seq: saved.seq, bytes: saved.bytes, mime: saved.mime, idempotent: !!saved.idempotent });
+    }
+    catch (e) { if (e.status) return res.status(e.status).json({ error: e.code, message: e.message }); res.status(500).json({ error: "write_failed", message: e.message }); }
   });
+// Saved media: list clips, download a clip (chunk or merged recording), and join audio chunks into one recording.
+app.get(P + "/sessions/:id/media", requirePartnerMedia, partnerSession, async (req, res) => {
+  const s = req.sos;
+  const info = async (kind, files) => Promise.all(files.map(async (f) => {
+    const st = await fsp.stat(path.join(kind === "audio" ? sessionAudioDir(s.id) : sessionVideoDir(s.id), f)).catch(() => null);
+    return { name: f, kind, bytes: st ? st.size : null, url: P + "/sessions/" + s.id + "/media/" + kind + "/" + f };
+  }));
+  res.json({ sessionId: s.id, audio: await info("audio", await listAudio(s.id)), video: await info("video", await listVideo(s.id)),
+    recording: (s.audioFiles || []).find((f) => /^recording\./.test(f)) || null,
+    mediaUploadOpen: mediaUploadOpen(s), mediaUploadUntil: mediaUploadUntil(s) });
+});
+app.get(P + "/sessions/:id/media/:kind/:file", requirePartnerMedia, partnerSession, (req, res) => {
+  const s = req.sos;
+  if (req.params.kind === "audio") return sendAudio(req, res, s, req.params.file);
+  if (req.params.kind === "video") return sendVideo(req, res, s, req.params.file);
+  res.status(400).json({ error: "bad_kind" });
+});
+app.post(P + "/sessions/:id/audio/finalize", requirePartnerMedia, partnerSession, billingGuard("continue"), async (req, res) => {
+  try { res.json({ ok: true, ...(await finalizeSessionAudio(req.sos)), keptChunks: true }); }
+  catch (e) { res.status(e.status || 500).json({ error: e.code || "finalize_failed", message: e.message }); }
+});
 function partnerIdentity(req, s, role, raw) {
   const tag = String(raw || (role === "publisher" ? s.deviceId : "") || "").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) || "anon";
   return (role === "publisher" ? "pub-" : "viewer-") + req.partner + "-" + tag;
@@ -1774,17 +2031,13 @@ function feedAuth(req, res, next) {
   if (req.path.indexOf("/stream") < 0 && req.path.indexOf("/media/") < 0) logActivity(req, res, k);
   next();
 }
-app.options(P + "/feed/*", (req, res) => {
-  res.setHeader("Access-Control-Allow-Origin", req.headers.origin || "*");
-  res.setHeader("Access-Control-Allow-Headers", "X-Read-Token, Last-Event-ID, Content-Type");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  res.status(204).end();
-});
 function feedSessionView(s, token) {
   const v = partnerView(s);
   const q = token ? "?token=" + encodeURIComponent(token) : "";
   v.audio = (s.audioFiles || []).filter((f) => f.startsWith("chunk-")).sort().map((f) => P + "/feed/sessions/" + s.id + "/media/audio/" + f + q);
   v.video = (s.videoFiles || []).slice().sort().map((f) => P + "/feed/sessions/" + s.id + "/media/video/" + f + q);
+  const rec = (s.audioFiles || []).find((f) => /^recording\./.test(f));
+  v.recording = rec ? P + "/feed/sessions/" + s.id + "/media/audio/" + rec + q : null;
   return v;
 }
 app.get(P + "/feed/sessions", feedAuth, (req, res) => {
@@ -2023,7 +2276,16 @@ for (const f of ["llms.txt", "llms-full.txt"]) {
   });
 }
 app.use(express.static(path.join(__dirname, "public")));
-app.use((err, req, res, next) => { console.error("error", req.method, req.path, err.message); res.status(err.status || 500).json({ error: err.status ? err.message : "server_error" }); });
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err && /^LIMIT_/.test(err.code || "")) {
+    if (err.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: "payload_too_large", message: "Clip is too large. Audio max 25 MB per clip, video max 40 MB per clip. Upload shorter clips (about 60 s)." });
+    return res.status(400).json({ error: "bad_upload", message: "Upload form error (" + (err.message || err.code) + "). Send one file field, or post the raw clip body with Content-Type audio/webm, audio/mp4, video/webm or video/mp4." });
+  }
+  if (err && (err.type === "entity.too.large" || err.status === 413)) return res.status(413).json({ error: "payload_too_large", message: "Request body is too large. Audio max 25 MB per clip, video max 40 MB per clip." });
+  console.error("error", req.method, req.path, err.message);
+  res.status(err.status || 500).json({ error: err.status ? err.message : "server_error" });
+});
 
 // =====================================================================
 // admin WebSocket (filtered per admin)

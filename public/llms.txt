@@ -18,7 +18,7 @@ Smart SOS is for security companies, campuses, estates, lone workers, NGOs, emer
 - Auth: secret API key (`ssos_live_…`) in `X-API-Key` or `Authorization: Bearer`. Read token (`ssos_pub_…`) for the browser display feed only.
 - Start SOS: `POST /sessions` with `external_ref`, `device_id`, `lat`, `lng`, `user`, `want_livekit`.
 - Updates: `POST /sessions/:id/location`, `/nearby`, `/events`, `/end`.
-- Media: `POST /sessions/:id/audio` (audio/webm or audio/mp4, max 25 MB) and `POST /sessions/:id/video?cam=rear|front` (video/webm or video/mp4, max 40 MB). Clips are about 60 seconds; after an SOS ends, uploads are accepted for 15 minutes (`POST_END_UPLOAD_WINDOW_MS`).
+- Media: `POST /sessions/:id/audio` (audio/webm or audio/mp4, max 25 MB) and `POST /sessions/:id/video?cam=rear|front` (video/webm or video/mp4, max 40 MB). Upload complete ~60 s clips (stop/start MediaRecorder every ~60 s; no timeslice fragments). Optional `?seq=N` sets order, `Idempotency-Key` makes retries safe. Bad clips return `415`; too large returns `413`. Browser uploads use CORS (origin must be in Allowed origins) and the short-lived `X-Session-Token` from `POST /sessions` (`uploadToken`). `GET /sessions/:id/media` lists/downloads clips; `POST /sessions/:id/audio/finalize` merges audio chunks. After an SOS ends, uploads are accepted for 15 minutes (`POST_END_UPLOAD_WINDOW_MS`).
 - Live A/V: `POST /sessions/:id/livekit/publisher` and `/livekit/viewer` (viewer needs `operator_id`). Tokens default to 15 minutes.
 - Display feed: `GET /feed/sessions`, `/feed/sessions/:id`, `/feed/stream` (SSE) with read token.
 - Embed widget: `{{BASE}}/embed/smart-sos.js`, `SmartSOS.mount(el, { token })`.
